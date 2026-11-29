@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libglvnd0 libgl1 libglx0 libegl1 libgles2 libgl1-mesa-dri libglx-mesa0 \
       fonts-liberation fonts-dejavu-core fonts-noto-color-emoji fonts-noto-core \
       fonts-ubuntu fonts-symbola \
-      x11-utils pulseaudio pulseaudio-utils gosu openbox tint2 xdg-utils \
+      x11-utils pulseaudio pulseaudio-utils gosu openbox tint2 xdg-utils weston \
     && rm -rf /var/lib/apt/lists/*
 
 # Русская локаль и часовой пояс по умолчанию.
@@ -43,7 +43,7 @@ WORKDIR /home/ubuntu
 ENV HOME=/home/ubuntu DISPLAY=:99
 
 # Никаких --headless и --enable-automation: браузер должен выглядеть обычным.
-# llvmpipe в блоклисте, поэтому WebGL включаем явно (--ignore-gpu-blocklist).
+# Режимные флаги (--ozone-platform, --use-gl, --use-angle) добавляет entrypoint.
 CMD ["--no-sandbox", \
      "--remote-debugging-port=9222", \
      "--remote-debugging-address=127.0.0.1", \
@@ -53,10 +53,6 @@ CMD ["--no-sandbox", \
      "--no-default-browser-check", \
      "--window-size=1600,900", \
      "--window-position=40,40", \
-     "--ozone-platform=x11", \
-     "--use-gl=angle", \
-     "--use-angle=gl", \
-     "--ignore-gpu-blocklist", \
      "--disable-dev-shm-usage", \
      "--disable-features=TranslateUI,MediaRouter", \
      "about:blank"]

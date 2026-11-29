@@ -6,6 +6,7 @@ services:
     shm_size: "1g"
     environment:
       TZ: "${BROWSER_TZ:-Etc/UTC}"
+      DISPLAY_MODE: "xvfb"
       CDP_RELAY_PORT: "9223"
       XVFB_SCREEN: "1680x1050x24"
     ports:

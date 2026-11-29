@@ -20,6 +20,7 @@ let send = null;
 let lastFrame = null;
 let lastMeta = { url: '', title: '' };
 let grabbing = false;
+let currentTarget = null; // вкладка, которая показана в просмотрщике
 
 let token = crypto.randomBytes(24).toString('base64url');
 let tokenUsed = false;
@@ -87,14 +88,26 @@ async function connect() {
   });
 }
 
-async function pickPage() {
+async function listPages() {
   const list = await (await fetch(CDP + '/json/list')).json();
-  const pages = list.filter((t) => t.type === 'page');
-  const good = pages.filter((t) => /^https?:/i.test(t.url) && !/devtools/.test(t.url));
-  const page = good[0] || pages.find((t) => !/^devtools/.test(t.url)) || pages[0];
-  if (!page) throw new Error('нет вкладок');
-  const a = await send('Target.attachToTarget', { targetId: page.id, flatten: true });
+  return list.filter((t) => t.type === 'page' && !/^devtools/i.test(t.url));
+}
+
+async function attach(targetId) {
+  const a = await send('Target.attachToTarget', { targetId, flatten: true });
   sessionId = a.result.sessionId;
+  currentTarget = targetId;
+  // активируем вкладку, иначе фоновая живёт в троттлинге и челленджи не проходятся
+  await send('Target.activateTarget', { targetId }).catch(() => {});
+}
+
+async function pickPage() {
+  const pages = await listPages();
+  const hit = currentTarget && pages.find((t) => t.id === currentTarget);
+  const good = pages.filter((t) => /^https?:/i.test(t.url));
+  const page = hit || good[0] || pages.find((t) => !/^devtools/i.test(t.url)) || pages[0];
+  if (!page) throw new Error('нет вкладок');
+  await attach(page.id);
 }
 
 async function grab() {
