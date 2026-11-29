@@ -1,0 +1,81 @@
+// Run with CHROMIUM_PATH set to a local Chromium binary.
+const assert = require('node:assert/strict');
+const { mkdtemp, rm, readFile } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { spawn } = require('node:child_process');
+const { setTimeout: delay } = require('node:timers/promises');
+const { chromium } = require('../../driver/node_modules/patchright');
+const { withAgentControl } = require('../../control');
+
+async function waitFor(read) {
+  for (let i = 0; i < 150; i++) {
+    const value = await read();
+    if (value) return value;
+    await delay(100);
+  }
+  throw new Error('Timed out');
+}
+
+(async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hands-test-'));
+  const args = { executablePath: process.env.CHROMIUM_PATH };
+  const stateFile = join(dir, 'viewer.json');
+  process.env.AGENT_HANDS_LOCK = join(dir, 'control');
+  let target, viewer, server;
+  try {
+    target = await chromium.launchPersistentContext(join(dir, 'browser'), {
+      ...args, deviceScaleFactor: Number(process.env.TEST_DPR || 1), args: ['--remote-debugging-port=0'], viewport: { width: 1600, height: 900 }
+    });
+    const cdpPort = (await readFile(join(dir, 'browser/DevToolsActivePort'), 'utf8')).split('\n')[0];
+    const page = target.pages()[0];
+    await page.setContent('<button style="position:fixed;right:10px;bottom:15px" onclick="this.textContent=\'Clicked\'">Target</button>');
+    server = spawn(process.execPath, [require.resolve('../live')], { env: {
+      ...process.env, CDP_URL: 'http://127.0.0.1:' + cdpPort, VIEWER_PORT: process.env.TEST_PORT || '18499', VIEWER_STATE: stateFile
+    }, stdio: ['ignore', 'ignore', 'inherit'] });
+    const state = await waitFor(() => readFile(stateFile, 'utf8').then(JSON.parse).catch(() => null));
+    viewer = await chromium.launch(args);
+    const ui = await viewer.newPage({ viewport: { width: 920, height: 640 } });
+    await ui.goto(state.url);
+    await ui.waitForFunction(() => document.querySelector('#hint').textContent === '');
+    let endStep;
+    const active = new Promise(resolve => { endStep = resolve; });
+    let started = false;
+    const step = withAgentControl(async () => { started = true; await active; });
+    await waitFor(() => started);
+    await ui.getByText('Забрать управление').click();
+    await ui.getByText('Завершается действие агента…').waitFor();
+    endStep();
+    await step;
+    await ui.getByText('Вы управляете', { exact: true }).waitFor();
+    let resumed = false;
+    const queued = withAgentControl(() => { resumed = true; });
+    for (const quality of ['fast','hd']) {
+      await ui.locator('#q').selectOption(quality);
+      await ui.waitForFunction(q => document.querySelector('canvas').width === (q === 'fast' ? 1280 : 1600), quality);
+      const canvas = await ui.locator('canvas').boundingBox();
+      const button = await page.locator('button').boundingBox();
+      await ui.mouse.click(canvas.x + canvas.width * (button.x + button.width / 2) / 1600,
+        canvas.y + canvas.height * (button.y + button.height / 2) / 900);
+      await page.getByText('Clicked', { exact: true }).waitFor();
+      await page.locator('button').evaluate(el => el.textContent = 'Target');
+    }
+    const endpoint = new URL('/state', state.url);
+    await ui.goto('about:blank');
+    await waitFor(async () => !(await (await fetch(endpoint)).json()).capturing);
+    assert.equal(resumed, false);
+    await ui.goto(new URL('/', state.url).href);
+    await ui.getByText('Вы управляете', { exact: true }).waitFor();
+    assert.equal(resumed, false);
+    await ui.getByRole('button', { name: 'Готово' }).click();
+    await ui.getByText('Готово. Управление возвращено агенту.').waitFor();
+    await queued;
+    assert.equal(resumed, true);
+    console.log('Passed: scaled clicks, in-flight agent step, manual takeover, reconnect, release.');
+  } finally {
+    server?.kill();
+    await viewer?.close();
+    await target?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

@@ -2,6 +2,7 @@
 // Свой браузер не запускает. Все действия — человеческие: кривая мыши,
 // посимвольный ввод, паузы, скролл колесом.
 const { chromium } = require('patchright');
+const { withAgentControl } = require('../control');
 const { observePage } = require('./observe');
 
 const CDP_URL = process.env.CDP_URL || 'http://127.0.0.1:9222';
@@ -82,6 +83,10 @@ async function sessionState(page) {
 }
 
 module.exports = {
-  connect, pause, humanMove, humanClick, humanType, humanScroll,
+  connect, pause, withAgentControl,
+  humanMove: (...args) => withAgentControl(() => humanMove(...args)),
+  humanClick: (...args) => withAgentControl(() => humanClick(...args)),
+  humanType: (...args) => withAgentControl(() => humanType(...args)),
+  humanScroll: (...args) => withAgentControl(() => humanScroll(...args)),
   sessionState, observePage, CDP_URL
 };

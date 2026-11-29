@@ -1,10 +1,11 @@
 // Открывает URL в уже запущенном Brave по «голому» CDP — без Playwright и его флагов.
 // Использование: CDP=http://127.0.0.1:9223 node tools/cdp-open.js <url> [--eval "выражение"]
+const { withAgentControl } = require('../control');
 const url = process.argv[2];
 const evalExpr = process.argv[3] === '--eval' ? process.argv[4] : null;
 const EP = process.env.CDP || 'http://127.0.0.1:9222';
 
-(async () => {
+withAgentControl(async () => {
   const ver = await (await fetch(EP + '/json/version')).json();
   const ws = new WebSocket(ver.webSocketDebuggerUrl);
   let id = 0;
@@ -40,4 +41,4 @@ const EP = process.env.CDP || 'http://127.0.0.1:9222';
   }
   console.log('target:', targetId);
   ws.close();
-})();
+}).catch(error => { console.error(error.message); process.exitCode = 1; });

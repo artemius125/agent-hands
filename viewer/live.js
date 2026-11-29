@@ -9,6 +9,7 @@
 //     Input.dispatch*, страница видит isTrusted=true.
 //
 // Запуск: CDP_URL=http://127.0.0.1:9223 node viewer/live.js [port]
+const { acquireControl } = require('../control');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -20,17 +21,13 @@ const BIND = process.env.VIEWER_BIND || '127.0.0.1';
 const STATE = process.env.VIEWER_STATE || '/tmp/agent-hands-viewer.json';
 const TTL_MS = Number(process.env.VIEWER_TTL || 15 * 60 * 1000);
 const IDLE_MS = Number(process.env.VIEWER_IDLE || 30000);
-const QUALITY = Math.max(20, Math.min(90, Number(process.env.VIEWER_QUALITY || 55)));
-const MAX_W = Number(process.env.VIEWER_MAX_WIDTH || 1920);
-const MAX_H = Number(process.env.VIEWER_MAX_HEIGHT || 1200);
-
 // Пресеты «картинка ↔ плавность». Меняются на лету: перезапуск скринкаста.
 const PRESETS = {
-  hd: { quality: 55, maxWidth: 1920, maxHeight: 1200 },
-  balance: { quality: 42, maxWidth: 1600, maxHeight: 1000 },
-  fast: { quality: 42, maxWidth: 1280, maxHeight: 800 }
+  hd: { ackDelay: 0, quality: 55, maxWidth: 1920, maxHeight: 1200 },
+  balance: { ackDelay: 45, quality: 42, maxWidth: 1600, maxHeight: 1000 },
+  fast: { ackDelay: 90, quality: 42, maxWidth: 1280, maxHeight: 800 }
 };
-let cast = { ...PRESETS.hd };
+let cast = { ...PRESETS.fast };
 if (process.env.VIEWER_PRESET && PRESETS[process.env.VIEWER_PRESET]) cast = { ...PRESETS[process.env.VIEWER_PRESET] };
 
 let token = crypto.randomBytes(24).toString('base64url');
@@ -43,7 +40,48 @@ const adminKey = crypto.randomBytes(24).toString('base64url');
 
 let cdp = null;          // { ws, send, on }
 let session = null;      // { sessionId, targetId }
-let currentTarget = null;
+let currentTarget = process.env.VIEWER_TARGET || null;
+let releaseControl = null;
+let requesting = false;
+let work = Promise.resolve();
+function enqueue(action) {
+  const result = work.then(action);
+  work = result.catch(error => sendJson({ t: 'error', text: error.message }));
+  return result;
+}
+function ownerState() {
+  return releaseControl ? 'human' : requesting ? 'waiting' : 'agent';
+}
+async function takeControl() {
+  if (requesting || releaseControl || revokedAt) return;
+  requesting = true;
+  sendJson({ t: 'owner', owner: ownerState() });
+  try {
+    const release = await acquireControl();
+    if (revokedAt) await release();
+    else {
+      releaseControl = release;
+      if (currentTarget && session) {
+        await cdp.send('Target.activateTarget', { targetId: currentTarget });
+      }
+    }
+  } catch (error) {
+    sendJson({ t: 'error', text: error.message });
+  } finally {
+    requesting = false;
+    sendJson({ t: 'owner', owner: ownerState() });
+  }
+}
+async function finish() {
+  revokedAt ||= Date.now();
+  client = null;
+  for (const ws of sockets) ws.close();
+  await enqueue(async () => {
+    await detach();
+    if (releaseControl) await releaseControl();
+    releaseControl = null;
+  });
+}
 let lastSize = { w: 0, h: 0 };
 const sockets = new Set(); // ws-клиенты браузера пользователя
 
@@ -69,9 +107,12 @@ async function connectCDP() {
 
   const send = (method, params = {}, sessionId) => new Promise((res, rej) => {
     const id = ++seq;
-    waiters.set(id, res);
-    try { ws.send(JSON.stringify({ id, method, params, sessionId })); } catch (e) { waiters.delete(id); return rej(e); }
-    setTimeout(() => { if (waiters.delete(id)) rej(new Error('CDP timeout: ' + method)); }, 10000);
+    const timer = setTimeout(() => {
+      waiters.delete(id);
+      rej(new Error('CDP timeout: ' + method));
+    }, 10000);
+    waiters.set(id, m => { clearTimeout(timer); m.error ? rej(new Error(m.error.message)) : res(m); });
+    try { ws.send(JSON.stringify({ id, method, params, sessionId })); } catch (e) { clearTimeout(timer); waiters.delete(id); return rej(e); }
   });
 
   ws.onmessage = (e) => {
@@ -79,23 +120,36 @@ async function connectCDP() {
     if (m.id && waiters.has(m.id)) { const w = waiters.get(m.id); waiters.delete(m.id); return w(m); }
     if (m.method) for (const l of listeners) { try { l(m); } catch { /* не падаем из-за одного обработчика */ } }
   };
-  ws.onclose = () => { cdp = null; session = null; };
+  ws.onclose = () => {
+    for (const resolve of waiters.values()) resolve({ error: { message: 'CDP disconnected' } });
+    waiters.clear();
+    cdp = null;
+    session = null;
+  };
 
   cdp = { ws, send, on: (f) => { listeners.add(f); return () => listeners.delete(f); } };
   cdp.on((m) => {
+    if (m.method === 'Target.detachedFromTarget' && session?.sessionId === m.params.sessionId) session = null;
     if (m.method !== 'Page.screencastFrame') return;
     if (!session || m.sessionId !== session.sessionId) return;
     const meta = m.params.metadata || {};
     if (meta.deviceWidth && (meta.deviceWidth !== lastSize.w || meta.deviceHeight !== lastSize.h)) {
       lastSize = { w: meta.deviceWidth, h: meta.deviceHeight };
-      sendJson({ t: 'size', w: lastSize.w, h: lastSize.h });
+      sendJson({ t: 'size', w: lastSize.w, h: lastSize.h, target: session.targetId });
     }
-    const buf = Buffer.from(m.params.data, 'base64');
-    for (const s of sockets) {
-      // кадры не копим: сеть/клиент не успевают — лучше пропустить, чем раздувать буфер
-      if (s.bufferedAmount < 1.5e6) s.send(buf, { binary: true });
+    for (const socket of sockets) {
+      if (socket.readyState === 1 && socket.bufferedAmount < 256 * 1024) {
+        socket.send(Buffer.from(m.params.data, 'base64'), { binary: true });
+      }
     }
-    cdp.send('Page.screencastFrameAck', { sessionId: m.params.sessionId }, session.sessionId).catch(() => {});
+    // Chromium bounds unacknowledged frames. Hold acknowledgements briefly
+    // in lighter presets so an animating page cannot drive full-rate encoding.
+    const sid = session.sessionId;
+    setTimeout(() => {
+      if (session?.sessionId === sid) {
+        cdp.send('Page.screencastFrameAck', { sessionId: m.params.sessionId }, sid).catch(() => {});
+      }
+    }, cast.ackDelay);
   });
   return cdp;
 }
@@ -106,28 +160,42 @@ async function listPages() {
 }
 
 async function startScreencast() {
-  if (!session) return;
+  if (!session || !sockets.size || revokedAt) return;
   const c = await connectCDP();
   await c.send('Page.startScreencast', {
     format: 'jpeg', quality: cast.quality, maxWidth: cast.maxWidth, maxHeight: cast.maxHeight, everyNthFrame: 1
   }, session.sessionId).catch(() => {});
 }
 
+async function detach() {
+  const old = session;
+  session = null;
+  lastSize = { w: 0, h: 0 };
+  if (old && cdp) {
+    await cdp.send('Page.stopScreencast', {}, old.sessionId).catch(() => {});
+    await cdp.send('Target.detachFromTarget', { sessionId: old.sessionId }).catch(() => {});
+  }
+}
+
 async function attach(targetId) {
   const c = await connectCDP();
-  if (session) await c.send('Page.stopScreencast', {}, session.sessionId).catch(() => {});
+  await detach();
   const a = await c.send('Target.attachToTarget', { targetId, flatten: true });
   session = { sessionId: a.result.sessionId, targetId };
   currentTarget = targetId;
   await startScreencast();
   // активируем вкладку: фоновая в Brave троттлится, челленджи и видео в ней не живут
-  await c.send('Target.activateTarget', { targetId }).catch(() => {});
+  if (releaseControl) await c.send('Target.activateTarget', { targetId }).catch(() => {});
 }
 
 async function pickPage() {
   const pages = await listPages();
   const hit = currentTarget && pages.find((t) => t.id === currentTarget);
   const good = pages.filter((t) => /^https?:/i.test(t.url));
+  if (currentTarget && !hit && (releaseControl || process.env.VIEWER_TARGET)) {
+    await pushTabs();
+    throw new Error('Вкладка закрыта. Выберите вкладку для просмотра.');
+  }
   const page = hit || good[0] || pages[0];
   if (!page) throw new Error('нет вкладок');
   await attach(page.id);
@@ -139,10 +207,8 @@ function sendJson(obj) {
 }
 
 // ---------- ввод ----------
-const MOD = { alt: 1, ctrl: 2, meta: 4, shift: 8 };
-
 async function onInput(msg) {
-  if (!session) return;
+  if (!session || msg.target !== session.targetId) return;
   const c = await connectCDP();
   const sid = session.sessionId;
   const x = Math.max(0, Math.round(msg.x || 0));
@@ -150,8 +216,8 @@ async function onInput(msg) {
   const modifiers = Number(msg.mod || 0);
 
   if (msg.t === 'm') {
-    await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers }, sid).catch(() => {});
-    maybeCursor(x, y);
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons: msg.buttons || 0, modifiers }, sid).catch(() => {});
+
   } else if (msg.t === 'd' || msg.t === 'u') {
     await c.send('Input.dispatchMouseEvent', {
       type: msg.t === 'd' ? 'mousePressed' : 'mouseReleased',
@@ -177,27 +243,6 @@ async function onInput(msg) {
   } else if (msg.t === 'paste') {
     await c.send('Input.insertText', { text: String(msg.text || '') }, sid).catch(() => {});
   }
-}
-
-// Стиль курсора как у страницы: над ссылкой — рука, над полем — текстовый.
-let cursorBusy = false;
-let cursorLast = 0;
-async function maybeCursor(x, y) {
-  const now = Date.now();
-  if (cursorBusy || now - cursorLast < 150) return;
-  cursorBusy = true;
-  cursorLast = now;
-  try {
-    const c = await connectCDP();
-    if (!session) return;
-    const r = await c.send('Runtime.evaluate', {
-      expression: `(function(){try{var e=document.elementFromPoint(${x},${y})||document.body;return getComputedStyle(e).cursor||'auto'}catch(_){return 'auto'}})()`,
-      returnByValue: true
-    }, session.sessionId);
-    const v = r.result?.result?.value;
-    if (typeof v === 'string' && v) sendJson({ t: 'cur', v });
-  } catch { /* курсор — украшение */ }
-  finally { cursorBusy = false; }
 }
 
 // ---------- страница ----------
@@ -229,21 +274,22 @@ const PAGE = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
  <option value="fast">Скорость 1280</option>
 </select>
 <button id="rl" title="Перезагрузить страницу">⟳ Reload</button>
-<button id="done">Готово</button></header>
+<span id="owner">Агент управляет</span><button id="take">Забрать управление</button><button id="done" disabled>Готово</button></header>
 <div id="tabs"></div>
 <div id="stage"><canvas id="c" tabindex="0" width="1280" height="720"></canvas><div id="hint">нет кадров</div></div>
 <script>
 const cv=document.getElementById('c'), ctx=cv.getContext('2d',{alpha:false});
 const uEl=document.getElementById('u'), fpsEl=document.getElementById('fps'), tabsEl=document.getElementById('tabs'), hint=document.getElementById('hint');
+let frameTarget=null, geometry=null, remoteW=0, remoteH=0, heartbeat, finished=false;
 let ws=null, frames=0, t0=performance.now();
 
-function send(o){ if(ws && ws.readyState===1) ws.send(JSON.stringify(o)); }
+function send(o){ if(ws && ws.readyState===1) ws.send(JSON.stringify({...o,target:frameTarget})); }
 
 function connect(){
   ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
   ws.binaryType='blob';
-  ws.onopen=()=>{ hint.textContent='подключено'; setInterval(()=>send({t:'ping'}),5000); };
-  ws.onclose=()=>{ hint.textContent='соединение закрыто'; setTimeout(connect,1500); };
+  ws.onopen=()=>{ hint.textContent='подключено'; if(savedQ) send({t:'cast',preset:savedQ}); heartbeat=setInterval(()=>send({t:'ping'}),5000); };
+  ws.onclose=()=>{ clearInterval(heartbeat); if(!finished){ hint.textContent='Восстанавливаем связь…'; setTimeout(connect,1500); } };
   ws.onmessage=onMessage;
 }
 
@@ -251,22 +297,31 @@ let decoding=false, pending=null;
 async function onMessage(ev){
   if(typeof ev.data==='string'){
     let m; try{ m=JSON.parse(ev.data); }catch(e){ return; }
-    if(m.t==='size'){ cv.width=m.w; cv.height=m.h; hint.textContent=''; }
+    if(m.t==='size'){ geometry={w:m.w,h:m.h,target:m.target}; }
+    else if(m.t==='owner'){
+      document.getElementById('owner').textContent=({human:'Вы управляете',waiting:'Завершается действие агента…',agent:'Агент управляет'})[m.owner];
+      document.getElementById('take').disabled=m.owner!=='agent';
+      document.getElementById('done').disabled=m.owner!=='human';
+      if(m.owner==='human') cv.focus();
+    }
+    else if(m.t==='error'){hint.textContent=m.text;}
     else if(m.t==='tabs'){ renderTabs(m.tabs); }
     else if(m.t==='cur'){ cv.style.cursor=m.v; }
     else if(m.t==='url'){ uEl.textContent=m.v; }
     return;
   }
   // бинарный кадр: держим только последний, чтобы не копить задержку
-  pending=ev.data;
+  if(!geometry) return;
+  pending={data:ev.data, geometry};
   if(decoding) return;
   decoding=true;
   while(pending){
-    const blob=pending; pending=null;
+    const frame=pending; pending=null;
     try{
-      const bmp=await createImageBitmap(blob);
+      const bmp=await createImageBitmap(frame.data);
       if(cv.width!==bmp.width || cv.height!==bmp.height){ cv.width=bmp.width; cv.height=bmp.height; }
       ctx.drawImage(bmp,0,0); bmp.close();
+      frameTarget=frame.geometry.target; remoteW=frame.geometry.w; remoteH=frame.geometry.h; hint.textContent='';
       frames++;
     }catch(e){}
   }
@@ -293,19 +348,18 @@ setInterval(()=>{
 
 function pos(e){
   const r=cv.getBoundingClientRect();
-  return {x:Math.round((e.clientX-r.left)*cv.width/r.width), y:Math.round((e.clientY-r.top)*cv.height/r.height)};
+  return {x:Math.round((e.clientX-r.left)*remoteW/r.width), y:Math.round((e.clientY-r.top)*remoteH/r.height)};
 }
 function mods(e){ return (e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0); }
 
 // мышь: событие на каждое движение, но не чаще кадра
 let pm=null, scheduled=false;
 cv.addEventListener('mousemove',(e)=>{
-  pm=pos(e);
-  if(!scheduled){ scheduled=true; requestAnimationFrame(()=>{ scheduled=false; if(pm){ send({t:'m',x:pm.x,y:pm.y}); pm=null; } }); }
+  pm={...pos(e),buttons:e.buttons};
+  if(!scheduled){ scheduled=true; requestAnimationFrame(()=>{ scheduled=false; if(pm){ send({t:'m',...pm}); pm=null; } }); }
 });
 cv.addEventListener('mousedown',(e)=>{ cv.focus(); const p=pos(e); send({t:'d',x:p.x,y:p.y,button:['left','middle','right'][e.button]||'left',clicks:e.detail||1,mod:mods(e)}); e.preventDefault(); });
 cv.addEventListener('mouseup',(e)=>{ const p=pos(e); send({t:'u',x:p.x,y:p.y,button:['left','middle','right'][e.button]||'left',clicks:e.detail||1,mod:mods(e)}); e.preventDefault(); });
-cv.addEventListener('dblclick',(e)=>{ const p=pos(e); send({t:'d',x:p.x,y:p.y,button:'left',clicks:2,mod:mods(e)}); send({t:'u',x:p.x,y:p.y,button:'left',clicks:2,mod:mods(e)}); });
 cv.addEventListener('contextmenu',(e)=>e.preventDefault());
 cv.addEventListener('wheel',(e)=>{
   e.preventDefault();
@@ -317,7 +371,7 @@ cv.addEventListener('wheel',(e)=>{
 // клавиатура: настоящие keyDown/keyUp, иначе в поля логина ничего не попадёт
 const TEXT_KEYS={Enter:'\\r'};
 window.addEventListener('keydown',(e)=>{
-  if(e.target && e.target.matches && e.target.matches('input,textarea')) return;
+  if(document.activeElement!==cv) return;
   let text;
   if(e.key.length===1) text=e.key;
   else if(TEXT_KEYS[e.key]) text=TEXT_KEYS[e.key];
@@ -325,7 +379,7 @@ window.addEventListener('keydown',(e)=>{
   if(['Tab','Backspace','ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','PageUp','PageDown','Home','End'].includes(e.key)) e.preventDefault();
 },true);
 window.addEventListener('keyup',(e)=>{
-  if(e.target && e.target.matches && e.target.matches('input,textarea')) return;
+  if(document.activeElement!==cv) return;
   send({t:'k',phase:'up',key:e.key,code:e.code,kc:e.keyCode,mod:mods(e)});
 },true);
 window.addEventListener('paste',(e)=>{
@@ -335,11 +389,19 @@ window.addEventListener('paste',(e)=>{
 
 const qSel=document.getElementById('q');
 const savedQ=localStorage.getItem('ah_q');
-if(savedQ){ qSel.value=savedQ; send({t:'cast',preset:savedQ}); }
+qSel.value=savedQ || ${JSON.stringify(Object.keys(PRESETS).find(key => PRESETS[key].maxWidth === cast.maxWidth))};
 qSel.onchange=()=>{ localStorage.setItem('ah_q',qSel.value); send({t:'cast',preset:qSel.value}); };
 
 document.getElementById('rl').onclick=()=>send({t:'reload'});
-document.getElementById('done').onclick=async()=>{ await fetch('/done',{method:'POST'}); location.reload(); };
+document.getElementById('take').onclick=()=>send({t:'take'});
+document.getElementById('done').onclick=async()=>{
+  finished=true;
+  try {
+    const result=await fetch('/done',{method:'POST'});
+    if(!result.ok) throw new Error();
+    document.body.textContent='Готово. Управление возвращено агенту.';
+  } catch { finished=false; hint.textContent='Не удалось вернуть управление'; }
+};
 
 connect();
 </script></body></html>`;
@@ -355,7 +417,7 @@ function sameOrigin(req) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const sid = cookieOf(req);
-  const alive = !revokedAt && Date.now() <= deadline;
+  const alive = !revokedAt && (Date.now() <= deadline || (client && (releaseControl || requesting)));
 
   if (url.pathname === '/') {
     const given = url.searchParams.get('t');
@@ -382,23 +444,20 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/revoke') {
-    const local = req.socket.remoteAddress === '127.0.0.1' || req.socket.remoteAddress === '::1';
-    if (url.searchParams.get('k') !== adminKey && !local) { res.writeHead(403); return res.end(); }
-    revokedAt = revokedAt || Date.now(); client = null;
-    for (const s of sockets) { try { s.close(); } catch { /* уже закрыт */ } }
+    if (url.searchParams.get('k') !== adminKey) { res.writeHead(403); return res.end(); }
+    await finish();
     res.writeHead(200); return res.end('closed');
   }
   if (url.pathname === '/state') {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({
-      revoked: !!revokedAt, client: !!client, connected: sockets.size,
-      ttl_left: Math.max(0, deadline - Date.now()), target: currentTarget, size: lastSize
+      owner: ownerState(), revoked: !!revokedAt, client: !!client, connected: sockets.size,
+      capturing: !!session, ttl_left: Math.max(0, deadline - Date.now()), target: currentTarget, size: lastSize
     }));
   }
   if (url.pathname === '/done' && req.method === 'POST') {
-    if (!sameOrigin(req)) { res.writeHead(403); return res.end(); }
-    revokedAt = revokedAt || Date.now(); client = null;
-    for (const s of sockets) { try { s.close(); } catch { /* уже закрыт */ } }
+    if (!sameOrigin(req) || !client || sid !== client || !releaseControl) { res.writeHead(403); return res.end(); }
+    await finish();
     res.writeHead(204); return res.end();
   }
   res.writeHead(404); res.end();
@@ -409,9 +468,9 @@ const wss = new WebSocketServer({ noServer: true });
 
 server.on('upgrade', (req, sock, head) => {
   const url = new URL(req.url, 'http://x');
-  const alive = !revokedAt && Date.now() <= deadline;
+  const alive = !revokedAt && (Date.now() <= deadline || (client && (releaseControl || requesting)));
   const sid = cookieOf(req);
-  if (url.pathname !== '/ws' || !alive || !client || sid !== client) {
+  if (sockets.size || !sameOrigin(req) || url.pathname !== '/ws' || !alive || !client || sid !== client) {
     sock.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     return sock.destroy();
   }
@@ -422,51 +481,45 @@ wss.on('connection', async (ws) => {
   sockets.add(ws);
   lastSeen = Date.now();
 
-  ws.on('message', async (raw, isBinary) => {
+  ws.on('message', (raw, isBinary) => {
+    if (revokedAt) return;
     if (isBinary) return;
     let m;
     try { m = JSON.parse(raw.toString()); } catch { return; }
     lastSeen = Date.now();
-    try {
-      if (m.t === 'ping') return;
+    if (!m || typeof m !== 'object') return;
+    if (m.t === 'ping') return;
+    if (m.t === 'take') { void takeControl(); return; }
+    if (!releaseControl && !['tab','cast'].includes(m.t)) return;
+    enqueue(async () => {
+      if (revokedAt || ws.readyState !== 1) return;
       if (m.t === 'tab') {
         const pages = await listPages();
-        if (!pages.some((p) => p.id === m.id)) return;
-        await attach(m.id);
+        if (pages.some(page => page.id === m.id)) await attach(m.id);
         await pushTabs();
-        return;
-      }
-      if (m.t === 'cast') {
-        if (PRESETS[m.preset]) cast = { ...PRESETS[m.preset] };
-        else cast = {
-          quality: Math.max(20, Math.min(90, Number(m.q) || cast.quality)),
-          maxWidth: Math.max(640, Math.min(2560, Number(m.w) || cast.maxWidth)),
-          maxHeight: Math.max(400, Math.min(1600, Number(m.h) || cast.maxHeight))
-        };
+      } else if (m.t === 'cast') {
+        if (!Object.hasOwn(PRESETS, m.preset)) return;
+        const next = PRESETS[m.preset];
+        if (next.maxWidth === cast.maxWidth) return;
+        cast = next;
         await startScreencast();
-        return;
+      } else if (m.t === 'reload') {
+        if (session) await cdp.send('Page.reload', {}, session.sessionId);
+      } else {
+        await onInput(m);
       }
-      if (m.t === 'reload') {
-        if (!session) return;
-        const c = await connectCDP();
-        await c.send('Page.reload', {}, session.sessionId).catch(() => {});
-        return;
-      }
-      await onInput(m);
-    } catch (e) { /* одно плохое событие не должно рвать сессию */ }
+    });
   });
 
-  ws.on('close', () => sockets.delete(ws));
+  ws.on('close', () => {
+    sockets.delete(ws);
+    enqueue(async () => { if (!sockets.size) await detach(); });
+  });
+  sendJson({ t: 'owner', owner: ownerState() });
 
   try {
-    if (!session) await pickPage();
-    else await startScreencast();
+    await enqueue(pickPage);
     await pushTabs();
-    if (session) {
-      const c = await connectCDP();
-      const r = await c.send('Runtime.evaluate', { expression: 'location.href', returnByValue: true }, session.sessionId);
-      if (r.result?.result?.value) sendJson({ t: 'url', v: r.result.result.value });
-    }
   } catch (e) {
     console.error('viewer: не удалось подключиться к вкладке:', e.message);
   }
@@ -477,22 +530,16 @@ async function pushTabs() {
     const pages = await listPages();
     const tabs = pages.map((p) => ({ id: p.id, title: p.title, url: p.url, current: p.id === currentTarget }));
     sendJson({ t: 'tabs', tabs });
+    sendJson({ t: 'url', v: tabs.find(tab => tab.current)?.url || '' });
   } catch { /* CDP мигнул */ }
 }
 
 setInterval(() => {
-  if (sockets.size) {
-    pushTabs();
-    if (session) {
-      connectCDP().then((c) => c.send('Runtime.evaluate', { expression: 'location.href', returnByValue: true }, session.sessionId))
-        .then((r) => { const v = r?.result?.result?.value; if (v) sendJson({ t: 'url', v }); })
-        .catch(() => {});
-    }
-  }
+  if (sockets.size) pushTabs();
 }, 3000);
 
 setInterval(() => {
-  if (client && !revokedAt && Date.now() - lastSeen > IDLE_MS) {
+  if (client && !revokedAt && !requesting && !releaseControl && Date.now() - lastSeen > IDLE_MS) {
     revokedAt = Date.now(); client = null;
     for (const s of sockets) { try { s.close(); } catch { /* уже */ } }
     console.log('viewer: сессия закрыта по простою');
@@ -504,8 +551,7 @@ setInterval(() => {
   setInterval(() => {
     if (revokedAt) return;
     if (!sockets.size) return;
-    if (!session) pickPage().catch(() => {});
-    else startScreencast().catch(() => {});
+    if (!session) enqueue(pickPage);
   }, 5000);
   server.listen(PORT, BIND, () => {
     const s = writeState({ cdp: CDP });
