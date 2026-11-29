@@ -42,6 +42,7 @@ const adminKey = crypto.randomBytes(24).toString('base64url');
 let cdp = null;          // { ws, send, on }
 let session = null;      // { sessionId, targetId }
 let currentTarget = process.env.VIEWER_TARGET || null;
+let releaseViewer = null;
 let releaseControl = null;
 let requesting = false;
 let work = Promise.resolve();
@@ -58,7 +59,7 @@ async function takeControl() {
   requesting = true;
   sendJson({ t: 'owner', owner: ownerState() });
   try {
-    const release = await acquireControl();
+    const release = await acquireControl({ timeout: 8 });
     if (revokedAt) await release();
     else {
       releaseControl = release;
@@ -81,6 +82,8 @@ async function finish() {
     await detach();
     if (releaseControl) await releaseControl();
     releaseControl = null;
+    if (releaseViewer) await releaseViewer();
+    releaseViewer = null;
   });
 }
 let lastSize = { w: 0, h: 0 };
@@ -229,17 +232,17 @@ async function onInput(msg) {
   const modifiers = Number(msg.mod || 0);
 
   if (msg.t === 'm') {
-    await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons: msg.buttons || 0, modifiers }, sid).catch(() => {});
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons: msg.buttons || 0, modifiers }, sid);
 
   } else if (msg.t === 'd' || msg.t === 'u') {
     await c.send('Input.dispatchMouseEvent', {
       type: msg.t === 'd' ? 'mousePressed' : 'mouseReleased',
       x, y, button: msg.button || 'left', clickCount: msg.clicks || 1, modifiers
-    }, sid).catch(() => {});
+    }, sid);
   } else if (msg.t === 'w') {
     await c.send('Input.dispatchMouseEvent', {
       type: 'mouseWheel', x, y, deltaX: msg.dx || 0, deltaY: msg.dy || 0, modifiers
-    }, sid).catch(() => {});
+    }, sid);
   } else if (msg.t === 'k') {
     const down = msg.phase === 'down';
     const text = down && typeof msg.text === 'string' && msg.text.length ? msg.text : undefined;
@@ -252,9 +255,9 @@ async function onInput(msg) {
       modifiers
     };
     if (text) { p.text = text; p.unmodifiedText = text; }
-    await c.send('Input.dispatchKeyEvent', p, sid).catch(() => {});
+    await c.send('Input.dispatchKeyEvent', p, sid);
   } else if (msg.t === 'paste') {
-    await c.send('Input.insertText', { text: String(msg.text || '') }, sid).catch(() => {});
+    await c.send('Input.insertText', { text: String(msg.text || '') }, sid);
   }
 }
 
@@ -275,6 +278,9 @@ const PAGE = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
  .tb.on{background:#2d6cdf;border-color:#2d6cdf;color:#fff}
  #stage{flex:1 1 auto;display:flex;align-items:center;justify-content:center;background:#000;overflow:hidden;position:relative}
  canvas{max-width:100%;max-height:100%;display:block;outline:none;cursor:default}
+ #owner{padding:5px 10px;background:#243144;color:#fff;border-radius:6px;font-weight:bold}
+ #owner[data-mode="human"]{background:#174b38;color:#c3ffdf}
+ #notice:not(:empty){padding:8px!important;background:#372e20}
  #hint{position:absolute;color:#777;font:13px system-ui;pointer-events:none}
  button{background:#1e1e1e;border:1px solid #333;color:#eee;border-radius:6px;padding:4px 9px;cursor:pointer;font:12px system-ui}
  select{background:#1e1e1e;border:1px solid #333;color:#eee;border-radius:6px;padding:4px 6px;font:12px system-ui;cursor:pointer}
@@ -287,13 +293,14 @@ const PAGE = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
  <option value="fast">Скорость 1280</option>
 </select>
 <button id="rl" title="Перезагрузить страницу">⟳ Reload</button>
-<span id="owner">Агент управляет</span><button id="take">Забрать управление</button><button id="done" disabled>Готово</button></header>
+<span id="owner" role="status" aria-live="polite">Подключаемся…</span><button id="take" disabled>Забрать управление</button><button id="done" disabled>Готово</button></header>
 <div style="display:flex;align-items:center;padding:4px 8px;gap:6px;background:#181b20"><div id="tabs" style="flex:1;min-width:0"></div><button id="newTab" disabled>＋ Новая вкладка</button></div>
 <form id="addressForm" style="display:flex;gap:6px;padding:6px 8px;background:#202329"><input id="address" aria-label="Адрес сайта" placeholder="Введите или вставьте адрес сайта" autocomplete="off" spellcheck="false" style="flex:1;min-width:0;padding:5px 10px" disabled><button id="go" disabled>Перейти</button></form>
 <div role="status" id="notice" style="padding:0 8px;color:#ffce94"></div>
-<div id="stage"><canvas id="c" tabindex="0" width="1280" height="720"></canvas><div id="hint">нет кадров</div></div>
+<div id="stage"><textarea id="ime" aria-label="Ввод на удалённой странице" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none"></textarea><canvas id="c" tabindex="0" width="1280" height="720"></canvas><div id="hint">нет кадров</div></div>
 <script>
 const cv=document.getElementById('c'), ctx=cv.getContext('2d',{alpha:false});
+const ime=document.getElementById('ime');
 const address=document.getElementById('address'), notice=document.getElementById('notice');
 let selectedTab=null, lastAddress='', editingAddress=false;
 const fpsEl=document.getElementById('fps'), tabsEl=document.getElementById('tabs'), hint=document.getElementById('hint');
@@ -306,7 +313,14 @@ function connect(){
   ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
   ws.binaryType='blob';
   ws.onopen=()=>{ hint.textContent='подключено'; if(savedQ) send({t:'cast',preset:savedQ}); heartbeat=setInterval(()=>send({t:'ping'}),5000); };
-  ws.onclose=()=>{ clearInterval(heartbeat); if(!finished){ hint.textContent='Восстанавливаем связь…'; setTimeout(connect,1500); } };
+  ws.onclose=()=>{
+    clearInterval(heartbeat);
+    if(finished) return;
+    document.getElementById('owner').textContent='Связь прервана';
+    for(const id of ['take','done','newTab','address','go']) document.getElementById(id).disabled=true;
+    hint.textContent='Восстанавливаем связь…';
+    setTimeout(connect,1500);
+  };
   ws.onmessage=onMessage;
 }
 
@@ -316,16 +330,17 @@ async function onMessage(ev){
     let m; try{ m=JSON.parse(ev.data); }catch(e){ return; }
     if(m.t==='size'){ geometry={w:m.w,h:m.h,target:m.target}; }
     else if(m.t==='owner'){
-      document.getElementById('owner').textContent=({human:'Вы управляете',waiting:'Завершается действие агента…',agent:'Агент управляет'})[m.owner];
+      document.getElementById('owner').dataset.mode=m.owner;
+      document.getElementById('owner').textContent=({human:'Вы управляете',waiting:'Ожидаем освобождения управления…',agent:'Агент управляет'})[m.owner];
       document.getElementById('take').disabled=m.owner!=='agent';
       document.getElementById('done').disabled=m.owner!=='human';
       for(const id of ['newTab','address','go']) document.getElementById(id).disabled=m.owner!=='human';
-      if(m.owner==='human' && !address.value) address.focus();
+      if(m.owner==='human'){notice.textContent='Теперь вы управляете. Введите адрес или нажмите на поле в открытой странице.';address.focus();address.select();}
     }
     else if(m.t==='error'){notice.textContent=m.text;}
     else if(m.t==='tabs'){ renderTabs(m.tabs); }
     else if(m.t==='cur'){ cv.style.cursor=m.v; }
-    else if(m.t==='navigated'){editingAddress=false;cv.focus();}
+    else if(m.t==='navigated'){editingAddress=false;ime.focus({preventScroll:true});}
     else if(m.t==='focusAddress'){address.focus();address.select();}
     return;
   }
@@ -356,8 +371,9 @@ function renderTabs(tabs){
   tabs.forEach((t,i)=>{
     const b=document.createElement('button');
     b.type='button';
+    b.dataset.target=t.id;
     b.className='tb'+(t.current?' on':'');
-    b.textContent=(i+1)+'. '+(t.url==='about:blank'?'Новая вкладка':t.title||t.url||'Вкладка');
+    b.textContent=(i+1)+'. '+(t.title && t.title!=='about:blank' ? t.title : t.url==='about:blank'?'Новая вкладка':t.url||'Вкладка');
     b.title=t.url;
     b.onclick=()=>send({t:'tab',id:t.id});
     tabsEl.appendChild(b);
@@ -382,7 +398,7 @@ cv.addEventListener('mousemove',(e)=>{
   pm={...pos(e),buttons:e.buttons};
   if(!scheduled){ scheduled=true; requestAnimationFrame(()=>{ scheduled=false; if(pm){ send({t:'m',...pm}); pm=null; } }); }
 });
-cv.addEventListener('mousedown',(e)=>{ cv.focus(); const p=pos(e); send({t:'d',x:p.x,y:p.y,button:['left','middle','right'][e.button]||'left',clicks:e.detail||1,mod:mods(e)}); e.preventDefault(); });
+cv.addEventListener('mousedown',(e)=>{ ime.focus({preventScroll:true}); const p=pos(e); send({t:'d',x:p.x,y:p.y,button:['left','middle','right'][e.button]||'left',clicks:e.detail||1,mod:mods(e)}); e.preventDefault(); });
 cv.addEventListener('mouseup',(e)=>{ const p=pos(e); send({t:'u',x:p.x,y:p.y,button:['left','middle','right'][e.button]||'left',clicks:e.detail||1,mod:mods(e)}); e.preventDefault(); });
 cv.addEventListener('contextmenu',(e)=>e.preventDefault());
 cv.addEventListener('wheel',(e)=>{
@@ -395,19 +411,27 @@ cv.addEventListener('wheel',(e)=>{
 // клавиатура: настоящие keyDown/keyUp, иначе в поля логина ничего не попадёт
 const TEXT_KEYS={Enter:'\\r'};
 window.addEventListener('keydown',(e)=>{
-  if(document.activeElement!==cv) return;
+  if(document.activeElement!==ime || e.isComposing) return;
   let text;
-  if(e.key.length===1) text=e.key;
+  if(e.key.length===1 && !e.ctrlKey && !e.metaKey) text=e.key;
   else if(TEXT_KEYS[e.key]) text=TEXT_KEYS[e.key];
   send({t:'k',phase:'down',key:e.key,code:e.code,kc:e.keyCode,mod:mods(e),text});
+  if(e.key.length===1 && !e.ctrlKey && !e.metaKey && !e.altKey) e.preventDefault();
   if(['Tab','Backspace','ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','PageUp','PageDown','Home','End'].includes(e.key)) e.preventDefault();
 },true);
 window.addEventListener('keyup',(e)=>{
-  if(document.activeElement!==cv) return;
+  if(document.activeElement!==ime || e.isComposing) return;
   send({t:'k',phase:'up',key:e.key,code:e.code,kc:e.keyCode,mod:mods(e)});
 },true);
+ime.addEventListener('input', e=>{
+  if(e.isComposing) return;
+  if(ime.value){send({t:'paste',text:ime.value});ime.value='';}
+});
+ime.addEventListener('compositionend', ()=>{
+  if(ime.value){send({t:'paste',text:ime.value});ime.value='';}
+});
 window.addEventListener('paste',(e)=>{
-  if(document.activeElement!==cv) return;
+  if(document.activeElement!==ime || e.isComposing) return;
   const t=(e.clipboardData||window.clipboardData).getData('text');
   if(t){ send({t:'paste',text:t}); e.preventDefault(); }
 });
@@ -418,7 +442,7 @@ qSel.value=savedQ || ${JSON.stringify(Object.keys(PRESETS).find(key => PRESETS[k
 qSel.onchange=()=>{ localStorage.setItem('ah_q',qSel.value); send({t:'cast',preset:qSel.value}); };
 
 address.oninput=()=>{editingAddress=true;notice.textContent='';};
-address.onkeydown=e=>{if(e.key==='Escape'){editingAddress=false;address.value=lastAddress;cv.focus();}};
+address.onkeydown=e=>{if(e.key==='Escape'){editingAddress=false;address.value=lastAddress;ime.focus({preventScroll:true});}};
 document.getElementById('newTab').onclick=()=>{editingAddress=false;notice.textContent='';send({t:'newTab'});};
 document.getElementById('addressForm').onsubmit=e=>{
   e.preventDefault();
@@ -427,14 +451,15 @@ document.getElementById('addressForm').onsubmit=e=>{
   send({t:'navigate',tab:selectedTab,url:address.value.trim()});
 };
 document.getElementById('rl').onclick=()=>send({t:'reload'});
-document.getElementById('take').onclick=()=>send({t:'take'});
+document.getElementById('take').onclick=()=>{notice.textContent='Запрошено ручное управление…';send({t:'take'});};
 document.getElementById('done').onclick=async()=>{
   finished=true;
+  notice.textContent='Возвращаем управление агенту…';
   try {
     const result=await fetch('/done',{method:'POST'});
     if(!result.ok) throw new Error();
     document.body.textContent='Готово. Управление возвращено агенту.';
-  } catch { finished=false; hint.textContent='Не удалось вернуть управление'; }
+  } catch { finished=false; notice.textContent='Не удалось вернуть управление. Нажмите «Готово» ещё раз.'; }
 };
 
 connect();
@@ -594,14 +619,14 @@ setInterval(() => {
 }, 3000);
 
 setInterval(() => {
-  if (client && !revokedAt && !requesting && !releaseControl && Date.now() - lastSeen > IDLE_MS) {
-    revokedAt = Date.now(); client = null;
-    for (const s of sockets) { try { s.close(); } catch { /* уже */ } }
+  if (!revokedAt && !requesting && !releaseControl && (Date.now() > deadline || (client && Date.now() - lastSeen > IDLE_MS))) {
+    finish().catch(console.error);
     console.log('viewer: сессия закрыта по простою');
   }
 }, 2000);
 
 (async () => {
+  releaseViewer = await acquireControl({ viewer: true, timeout: 0 });
   await connectCDP().catch((e) => console.error('viewer: CDP пока недоступен:', e.message));
   setInterval(() => {
     if (revokedAt) return;
@@ -613,4 +638,4 @@ setInterval(() => {
     console.log(`viewer: ${s.url}`);
     console.log(`viewer: отзыв  curl "http://127.0.0.1:${PORT}/revoke?k=${adminKey}"`);
   });
-})();
+})().catch(error => { console.error(error.message); process.exit(1); });

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { mkdtemp, rm, readFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { chromium } = require('../../driver/node_modules/patchright');
 const { withAgentControl } = require('../../control');
@@ -24,7 +24,7 @@ async function waitFor(read) {
   process.env.AGENT_HANDS_LOCK = join(dir, 'control');
   const site = require('node:http').createServer((req,res) => {
     res.setHeader('Content-Type','text/html; charset=utf-8');
-    res.end('<title>Проверка адреса</title><p>Открыто</p>');
+    res.end('<title>Проверка адреса</title><input style="position:fixed;left:30%;top:40%;width:40%" placeholder="Введите текст">');
   });
   await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));
   let target, viewer, server;
@@ -51,7 +51,7 @@ async function waitFor(read) {
     const step = withAgentControl(async () => { started = true; await active; });
     await waitFor(() => started);
     await ui.getByText('Забрать управление').click();
-    await ui.getByText('Завершается действие агента…').waitFor();
+    await ui.getByText('Ожидаем освобождения управления…').waitFor();
     endStep();
     await step;
     await ui.getByText('Вы управляете', { exact: true }).waitFor();
@@ -78,16 +78,35 @@ async function waitFor(read) {
     const address = ui.getByRole('textbox',{name:'Адрес сайта'});
     await ui.waitForFunction(()=>document.activeElement.id==='address');
     const url = 'http://127.0.0.1:' + site.address().port + '/';
-    await address.fill(url);
+    await address.click();
+    await ui.keyboard.type(url);
     await address.press('Enter');
     await ui.locator('#tabs .on').filter({hasText:'Проверка адреса'}).waitFor();
     assert.equal(await address.inputValue(),url);
+    const form = target.pages().find(tab=>tab.url()===url);
+    assert.ok(form);
+    const box = await form.locator('input').boundingBox();
+    const size = await form.evaluate(()=>[innerWidth,innerHeight]);
+    const canvas = await ui.locator('canvas').boundingBox();
+    await ui.mouse.click(canvas.x+canvas.width*(box.x+box.width/2)/size[0],
+      canvas.y+canvas.height*(box.y+box.height/2)/size[1]);
+    await ui.keyboard.type('Agent ');
+    await ui.keyboard.insertText('Привет');
+    await ui.keyboard.press('Backspace');
+    await ui.keyboard.insertText('т!');
+    await waitFor(async()=>await form.locator('input').inputValue()==='Agent Привет!');
     await ui.locator('#tabs').getByRole('button',{name:originalTab.replace(/^\d+\. /,''),exact:false}).first().click();
     await waitFor(()=>address.inputValue().then(value=>value===''));
+    await form.close();
     const endpoint = new URL('/state', state.url);
     await ui.goto('about:blank');
     await waitFor(async () => !(await (await fetch(endpoint)).json()).capturing);
     assert.equal(resumed, false);
+    const duplicate = spawnSync(process.execPath, [require.resolve('../live')], {
+      env: { ...process.env, VIEWER_PORT: '0' }, encoding: 'utf8', timeout: 3000
+    });
+    assert.equal(duplicate.status, 1);
+    assert.match(duplicate.stderr, /уже открыт просмотрщик/);
     await ui.goto(new URL('/', state.url).href);
     await ui.getByText('Вы управляете', { exact: true }).waitFor();
     assert.equal(resumed, false);
