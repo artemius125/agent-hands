@@ -42,7 +42,7 @@ async function waitFor(read) {
     assert.equal(catalog.overview.items.filter(item=>item.url).length,3);
     const chosen = catalog.overview.items.find(item=>item.label==='Рубашка Б');
     server = spawn(process.execPath, [require.resolve('../live')], { env: {
-      ...process.env, CDP_URL: 'http://127.0.0.1:' + cdpPort, VIEWER_PORT: process.env.TEST_PORT || '18499', VIEWER_STATE: stateFile
+      ...process.env, VIEWER_MANUAL_IDLE: '9000', CDP_URL: 'http://127.0.0.1:' + cdpPort, VIEWER_PORT: process.env.TEST_PORT || '18499', VIEWER_STATE: stateFile
     }, stdio: ['ignore', 'ignore', 'inherit'] });
     const state = await waitFor(() => readFile(stateFile, 'utf8').then(JSON.parse).catch(() => null));
     viewer = await chromium.launch(args);
@@ -173,6 +173,20 @@ async function waitFor(read) {
     await ui.goto(recoveryFile);
     await ui.getByRole('button',{name:'Вернуть управление агенту'}).click();
     await ui.getByText('Готово. Управление возвращено агенту.').waitFor();
+    await ui.goto(recoveryFile);
+    await ui.getByRole('button',{name:'Продолжить мой сеанс'}).click();
+    await ui.getByRole('button',{name:'Забрать управление'}).click();
+    await ui.getByText('Вы управляете',{exact:true}).waitFor();
+    const idleResume = resumePage(target);
+    await delay(5000);
+    await ui.locator('#address').fill('ещё работаю');
+    await delay(5000);
+    assert.equal((await (await fetch(endpoint)).json()).owner,'human');
+    await ui.getByText('Сеанс завершён после бездействия. Управление возвращено агенту.').waitFor({timeout:12000});
+    const afterIdle = await idleResume;
+    assert.equal(afterIdle.page,form);
+    await afterIdle.snapshot.dispose();
+    assert.equal((await (await fetch(endpoint)).json()).endedByIdle,true);
     console.log('Passed: scaled clicks, in-flight agent step, manual takeover, reconnect, release.');
   } finally {
     site.close();

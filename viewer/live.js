@@ -34,6 +34,10 @@ if (process.env.VIEWER_PRESET && PRESETS[process.env.VIEWER_PRESET]) cast = { ..
 let token = crypto.randomBytes(24).toString('base64url');
 let tokenUsed = false;
 let client = null;
+const MANUAL_IDLE_MS = Number(process.env.VIEWER_MANUAL_IDLE || 15 * 60 * 1000);
+if (!Number.isFinite(MANUAL_IDLE_MS) || MANUAL_IDLE_MS <= 0) throw new Error('Invalid VIEWER_MANUAL_IDLE');
+let manualUntil = 0;
+let endedByIdle = false;
 let lastSeen = Date.now();
 let revokedAt = null;
 let deadline = Date.now() + TTL_MS;
@@ -73,6 +77,7 @@ async function takeControl() {
         await recordHandoff({ id: crypto.randomUUID(), manual: true, originalTarget });
       } catch (error) { await release(); throw error; }
       if (revokedAt) { await release(); return; }
+      manualUntil = Date.now() + MANUAL_IDLE_MS;
       releaseControl = release;
       if (currentTarget && session) {
         await cdp.send('Target.activateTarget', { targetId: currentTarget });
@@ -85,9 +90,9 @@ async function takeControl() {
     sendJson({ t: 'owner', owner: ownerState() });
   }
 }
-async function finish() {
+async function finish(idle = false) {
   return enqueue(async () => {
-    if (revokedAt) return;
+    if (revokedAt || (idle && (!releaseControl || Date.now() < manualUntil))) return;
     finishing = true;
     try {
       if (releaseControl) {
@@ -96,9 +101,10 @@ async function finish() {
         await recordHandoff({ id: crypto.randomUUID(), targetId: selected?.id || null,
           url: selected?.url || null, originalTarget, originalOpen: pages.some(p => p.id === originalTarget) });
       }
+      endedByIdle = idle;
       revokedAt = Date.now();
       client = null;
-      for (const ws of sockets) ws.close();
+      for (const ws of sockets) ws.close(idle ? 4002 : 1000);
       await detach();
       if (releaseControl) await releaseControl();
       releaseControl = null;
@@ -369,11 +375,18 @@ function connect(){
     clearInterval(heartbeat);
     if(event.code===4001){document.body.textContent='Сеанс продолжен в другом окне.';return;}
     if(finished) return;
+    if(event.code===4002){document.body.textContent='Сеанс завершён после бездействия. Управление возвращено агенту.';return;}
     document.getElementById('owner').textContent='Связь прервана';
     for(const id of ['take','done','newTab','address','go','rl','back','forward']) document.getElementById(id).disabled=true;
     updateNavigation();
     hint.textContent='Восстанавливаем связь…';
-    setTimeout(connect,1500);
+    setTimeout(async()=>{
+      try {
+        const state=await (await fetch('/state',{cache:'no-store'})).json();
+        if(state.revoked){document.body.textContent=state.endedByIdle?'Сеанс завершён после бездействия. Управление возвращено агенту.':'Сеанс завершён.';return;}
+      }catch{}
+      connect();
+    },1500);
   };
   ws.onmessage=onMessage;
 }
@@ -515,7 +528,7 @@ const savedQ=localStorage.getItem('ah_q');
 qSel.value=savedQ || ${JSON.stringify(Object.keys(PRESETS).find(key => PRESETS[key].maxWidth === cast.maxWidth))};
 qSel.onchange=()=>{ localStorage.setItem('ah_q',qSel.value); send({t:'cast',preset:qSel.value}); };
 
-address.oninput=()=>{editingAddress=true;notice.textContent='';};
+address.oninput=()=>{send({t:'activity'});editingAddress=true;notice.textContent='';};
 address.onkeydown=e=>{if(e.key==='Escape'){editingAddress=false;address.value=lastAddress;ime.focus({preventScroll:true});}};
 document.getElementById('newTab').onclick=()=>{editingAddress=false;notice.textContent='';send({t:'newTab'});};
 document.getElementById('addressForm').onsubmit=e=>{
@@ -577,6 +590,7 @@ async function serve(req, res) {
       try {
         if (!releaseViewer) releaseViewer = await acquireControl({ viewer: true, timeout: 0 });
         revokedAt = null;
+        endedByIdle = false;
         currentTarget = null;
         deadline = Date.now() + TTL_MS;
       } catch { return accessNotice(res, 409, 'Для профиля открыт другой просмотрщик'); }
@@ -625,7 +639,7 @@ async function serve(req, res) {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({
       owner: ownerState(), revoked: !!revokedAt, client: !!client, connected: sockets.size,
-      capturing: !!session, ttl_left: Math.max(0, deadline - Date.now()), target: currentTarget, size: lastSize
+      capturing: !!session, endedByIdle, manual_idle_left: releaseControl ? Math.max(0, manualUntil - Date.now()) : null, ttl_left: Math.max(0, deadline - Date.now()), target: currentTarget, size: lastSize
     }));
   }
   if (url.pathname === '/done' && req.method === 'POST') {
@@ -666,7 +680,12 @@ wss.on('connection', async (ws) => {
     try { m = JSON.parse(raw.toString()); } catch { return; }
     lastSeen = Date.now();
     if (!m || typeof m !== 'object') return;
+    if (releaseControl && Date.now() >= manualUntil) { void finish(true).catch(console.error); return; }
     if (m.t === 'ping') return;
+    if (releaseControl && ['activity','m','d','u','w','paste','k','tab','newTab','closeTab','history','navigate','reload'].includes(m.t)) {
+      manualUntil = Date.now() + MANUAL_IDLE_MS;
+    }
+    if (m.t === 'activity') return;
     if (m.t === 'take') { void takeControl(); return; }
     if (!releaseControl && !['tab','cast'].includes(m.t)) return;
     enqueue(async () => {
@@ -758,7 +777,9 @@ setInterval(() => {
 }, 3000);
 
 setInterval(() => {
-  if (releaseViewer && !revokedAt && !requesting && !releaseControl && (Date.now() > deadline || (client && Date.now() - lastSeen > IDLE_MS))) {
+  if (releaseControl && !finishing && Date.now() >= manualUntil) {
+    finish(true).catch(console.error);
+  } else if (releaseViewer && !revokedAt && !requesting && !releaseControl && (Date.now() > deadline || (client && Date.now() - lastSeen > IDLE_MS))) {
     finish().catch(console.error);
     console.log('viewer: сессия закрыта по простою');
   }
