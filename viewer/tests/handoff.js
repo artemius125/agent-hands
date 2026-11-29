@@ -95,9 +95,27 @@ async function waitFor(read) {
     await ui.keyboard.press('Backspace');
     await ui.keyboard.insertText('т!');
     await waitFor(async()=>await form.locator('input').inputValue()==='Agent Привет!');
+    await target.route('https://www.google.com/search?**', route => route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: '<title>Результаты поиска</title><a href="'+url+'detail">Карточка</a>'
+    }));
+    const query = 'атласная рубашка';
+    await address.fill(query);
+    await address.press('Enter');
+    await form.waitForURL(u=>u.hostname==='www.google.com' && u.searchParams.get('q')===query);
+    const link = await form.locator('a').boundingBox();
+    await ui.mouse.click(canvas.x+canvas.width*(link.x+link.width/2)/size[0],
+      canvas.y+canvas.height*(link.y+link.height/2)/size[1]);
+    await waitFor(()=>form.url()===url+'detail');
+    await ui.getByTitle('Назад',{exact:true}).click();
+    await waitFor(()=>new URL(form.url()).hostname==='www.google.com');
+    await ui.getByTitle('Вперёд',{exact:true}).click();
+    await waitFor(()=>form.url()===url+'detail');
     await ui.locator('#tabs').getByRole('button',{name:originalTab.replace(/^\d+\. /,''),exact:false}).first().click();
     await waitFor(()=>address.inputValue().then(value=>value===''));
-    await form.close();
+    await ui.getByRole('button',{name:'Закрыть вкладку Проверка адреса'}).click();
+    await waitFor(()=>form.isClosed());
+    assert.equal(target.pages().length,1);
     const endpoint = new URL('/state', state.url);
     await ui.goto('about:blank');
     await waitFor(async () => !(await (await fetch(endpoint)).json()).capturing);
