@@ -29,7 +29,9 @@ async function waitFor(read) {
     });
     const cdpPort = (await readFile(join(dir, 'browser/DevToolsActivePort'), 'utf8')).split('\n')[0];
     const page = target.pages()[0];
-    await page.setContent('<button style="position:fixed;right:10px;bottom:15px" onclick="this.textContent=\'Clicked\'">Target</button>');
+    await page.setContent(`<style>body{background:white}</style>
+      <button style="position:fixed;right:10px;bottom:15px"
+        onclick="document.body.style.background=document.body.style.background==='black'?'white':'black'">Target</button>`);
     server = spawn(process.execPath, [require.resolve('../live')], { env: {
       ...process.env, CDP_URL: 'http://127.0.0.1:' + cdpPort, VIEWER_PORT: process.env.TEST_PORT || '18499', VIEWER_STATE: stateFile
     }, stdio: ['ignore', 'ignore', 'inherit'] });
@@ -55,10 +57,16 @@ async function waitFor(read) {
       await ui.waitForFunction(q => document.querySelector('canvas').width === (q === 'fast' ? 1280 : 1600), quality);
       const canvas = await ui.locator('canvas').boundingBox();
       const button = await page.locator('button').boundingBox();
-      await ui.mouse.click(canvas.x + canvas.width * (button.x + button.width / 2) / 1600,
-        canvas.y + canvas.height * (button.y + button.height / 2) / 900);
-      await page.getByText('Clicked', { exact: true }).waitFor();
-      await page.locator('button').evaluate(el => el.textContent = 'Target');
+      for (let i = 0; i < 4; i++) {
+        await ui.mouse.click(canvas.x + canvas.width * (button.x + button.width / 2) / 1600,
+          canvas.y + canvas.height * (button.y + button.height / 2) / 900);
+        // Check what the operator actually sees, including the last static frame.
+        await ui.waitForFunction(dark => {
+          const view = document.querySelector('canvas');
+          const pixel = view.getContext('2d').getImageData(view.width >> 1, view.height >> 1, 1, 1);
+          return dark ? pixel.data[0] < 30 : pixel.data[0] > 225;
+        }, i % 2 === 0, { timeout: 4000 });
+      }
     }
     const endpoint = new URL('/state', state.url);
     await ui.goto('about:blank');

@@ -23,9 +23,9 @@ const TTL_MS = Number(process.env.VIEWER_TTL || 15 * 60 * 1000);
 const IDLE_MS = Number(process.env.VIEWER_IDLE || 30000);
 // Пресеты «картинка ↔ плавность». Меняются на лету: перезапуск скринкаста.
 const PRESETS = {
-  hd: { ackDelay: 0, quality: 55, maxWidth: 1920, maxHeight: 1200 },
-  balance: { ackDelay: 45, quality: 42, maxWidth: 1600, maxHeight: 1000 },
-  fast: { ackDelay: 90, quality: 42, maxWidth: 1280, maxHeight: 800 }
+  hd: { quality: 55, maxWidth: 1920, maxHeight: 1200 },
+  balance: { quality: 42, maxWidth: 1600, maxHeight: 1000 },
+  fast: { quality: 42, maxWidth: 1280, maxHeight: 800 }
 };
 let cast = { ...PRESETS.fast };
 if (process.env.VIEWER_PRESET && PRESETS[process.env.VIEWER_PRESET]) cast = { ...PRESETS[process.env.VIEWER_PRESET] };
@@ -133,25 +133,37 @@ async function connectCDP() {
     if (m.method !== 'Page.screencastFrame') return;
     if (!session || m.sessionId !== session.sessionId) return;
     const meta = m.params.metadata || {};
-    if (meta.deviceWidth && (meta.deviceWidth !== lastSize.w || meta.deviceHeight !== lastSize.h)) {
-      lastSize = { w: meta.deviceWidth, h: meta.deviceHeight };
-      sendJson({ t: 'size', w: lastSize.w, h: lastSize.h, target: session.targetId });
-    }
-    for (const socket of sockets) {
-      if (socket.readyState === 1 && socket.bufferedAmount < 256 * 1024) {
-        socket.send(Buffer.from(m.params.data, 'base64'), { binary: true });
+    if (meta.deviceWidth && meta.deviceHeight) {
+      if (lastSize.w !== meta.deviceWidth || lastSize.h !== meta.deviceHeight) {
+        lastSize = { w: meta.deviceWidth, h: meta.deviceHeight };
+      }
+      for (const socket of sockets) {
+        // Keep the newest pending frame, including the final frame after a click.
+        socket.pendingFrame = { data: m.params.data, size: lastSize, target: session.targetId };
+        flushFrame(socket);
       }
     }
-    // Chromium bounds unacknowledged frames. Hold acknowledgements briefly
-    // in lighter presets so an animating page cannot drive full-rate encoding.
-    const sid = session.sessionId;
-    setTimeout(() => {
-      if (session?.sessionId === sid) {
-        cdp.send('Page.screencastFrameAck', { sessionId: m.params.sessionId }, sid).catch(() => {});
-      }
-    }, cast.ackDelay);
+    // Prompt acknowledgements keep the final update of a static page visible.
+    cdp.send('Page.screencastFrameAck', { sessionId: m.params.sessionId }, session.sessionId).catch(() => {});
   });
   return cdp;
+}
+
+function flushFrame(socket) {
+  if (socket.sendingFrame || !socket.pendingFrame || socket.readyState !== 1) return;
+  const frame = socket.pendingFrame;
+  socket.pendingFrame = null;
+  if (frame.target !== session?.targetId) return;
+  socket.sendingFrame = true;
+  if (socket.sentSize !== frame.size || socket.sentTarget !== frame.target) {
+    socket.send(JSON.stringify({ t: 'size', ...frame.size, target: frame.target }));
+    socket.sentSize = frame.size;
+    socket.sentTarget = frame.target;
+  }
+  socket.send(Buffer.from(frame.data, 'base64'), { binary: true }, error => {
+    socket.sendingFrame = false;
+    if (!error) flushFrame(socket);
+  });
 }
 
 async function listPages() {
@@ -502,6 +514,7 @@ wss.on('connection', async (ws) => {
         const next = PRESETS[m.preset];
         if (next.maxWidth === cast.maxWidth) return;
         cast = next;
+        if (session) await cdp.send('Page.stopScreencast', {}, session.sessionId);
         await startScreencast();
       } else if (m.t === 'reload') {
         if (session) await cdp.send('Page.reload', {}, session.sessionId);
