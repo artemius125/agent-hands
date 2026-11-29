@@ -139,17 +139,24 @@ const PAGE = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>
  body{margin:0;background:#111;color:#ddd;font:13px system-ui;display:flex;flex-direction:column;height:100vh}
  header{padding:8px 12px;background:#171717;border-bottom:1px solid #262626;display:flex;gap:12px;align-items:center}
  #u{color:#888;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+ #tabs{display:flex;gap:6px;padding:6px 10px;background:#141414;border-bottom:1px solid #262626;overflow-x:auto}
+ .tb{background:#1d1d1d;border:1px solid #2c2c2c;color:#bbb;border-radius:6px 6px 0 0;padding:4px 10px;
+     max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;font:12px system-ui}
+ .tb.on{background:#2d6cdf;border-color:#2d6cdf;color:#fff}
  #v{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}
  #img{max-width:100%;max-height:100%;cursor:crosshair}
  input{background:#1e1e1e;border:1px solid #333;color:#eee;border-radius:6px;padding:4px 8px}
  #done{background:#2d6cdf;border:0;color:#fff;border-radius:6px;padding:6px 12px;cursor:pointer}
+ #rl{background:#1e1e1e;border:1px solid #333;color:#eee;border-radius:6px;padding:5px 9px;cursor:pointer}
 </style></head><body>
 <header><b>Agent Hands</b><span id="u"></span>
+<button id="rl" title="Перезагрузить страницу">⟳</button>
 <input id="t" placeholder="текст + Enter" size="24">
 <button id="done">Готово</button></header>
+<div id="tabs"></div>
 <div id="v"><img id="img" src="/frame.jpg"></div>
 <script>
-const img=document.getElementById('img'), u=document.getElementById('u');
+const img=document.getElementById('img'), u=document.getElementById('u'), tabsEl=document.getElementById('tabs');
 async function tick(){
   try{
     const r=await fetch('/meta');
@@ -161,10 +168,34 @@ async function tick(){
   setTimeout(tick,700);
 }
 tick();
+async function loadTabs(){
+  try{
+    const r=await fetch('/tabs');
+    if(r.ok){
+      const d=await r.json();
+      tabsEl.innerHTML='';
+      d.tabs.forEach((t,i)=>{
+        const b=document.createElement('div');
+        b.className='tb'+(t.current?' on':'');
+        b.textContent=(i+1)+'. '+(t.title||t.url||'вкладка');
+        b.title=t.url;
+        b.onclick=()=>fetch('/tab?id='+encodeURIComponent(t.id),{method:'POST'});
+        tabsEl.appendChild(b);
+      });
+    }
+  }catch(e){}
+  setTimeout(loadTabs,2500);
+}
+loadTabs();
+document.getElementById('rl').onclick=()=>fetch('/reload',{method:'POST'});
 img.addEventListener('click', async (e)=>{
   const r=img.getBoundingClientRect();
   await fetch('/click?x='+((e.clientX-r.left)/r.width)+'&y='+((e.clientY-r.top)/r.height),{method:'POST'});
 });
+img.addEventListener('wheel', async (e)=>{
+  e.preventDefault();
+  await fetch('/wheel?dy='+Math.round(e.deltaY),{method:'POST'});
+},{passive:false});
 document.getElementById('t').addEventListener('keydown', async (e)=>{
   if(e.key!=='Enter') return; e.preventDefault();
   await fetch('/type?text='+encodeURIComponent(e.target.value),{method:'POST'}); e.target.value='';
@@ -240,6 +271,43 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/meta') {
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     return res.end(JSON.stringify(lastMeta));
+  }
+  if (url.pathname === '/tabs') {
+    let pages = [];
+    try { pages = await listPages(); } catch { /* CDP может мигнуть */ }
+    const tabs = pages.map((t) => ({ id: t.id, title: t.title, url: t.url, current: t.id === currentTarget }));
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    return res.end(JSON.stringify({ tabs }));
+  }
+  if (url.pathname === '/tab' && req.method === 'POST') {
+    if (!sameOrigin(req)) { res.writeHead(403); return res.end(); }
+    if (!send) { res.writeHead(503); return res.end(); }
+    const id = url.searchParams.get('id') || '';
+    try {
+      const pages = await listPages();
+      if (!pages.some((t) => t.id === id)) { res.writeHead(404); return res.end(); }
+      await attach(id);
+      sessionId && (await grab());
+      res.writeHead(204); return res.end();
+    } catch (e) {
+      res.writeHead(500); return res.end(String(e.message || e));
+    }
+  }
+  if (url.pathname === '/reload' && req.method === 'POST') {
+    if (!sameOrigin(req)) { res.writeHead(403); return res.end(); }
+    if (!send) { res.writeHead(503); return res.end(); }
+    await send('Page.reload', { ignoreCache: false }, sessionId).catch(() => {});
+    res.writeHead(204); return res.end();
+  }
+  if (url.pathname === '/wheel' && req.method === 'POST') {
+    if (!sameOrigin(req)) { res.writeHead(403); return res.end(); }
+    if (!send) { res.writeHead(503); return res.end(); }
+    const vp = lastMeta.viewport || { w: 1600, h: 900 };
+    const dy = Math.max(-1500, Math.min(1500, Number(url.searchParams.get('dy')) || 0));
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x: Math.round(vp.w / 2), y: Math.round(vp.h / 2), deltaX: 0, deltaY: dy
+    }, sessionId).catch(() => {});
+    res.writeHead(204); return res.end();
   }
   if (url.pathname === '/click' && req.method === 'POST') {
     if (!sameOrigin(req)) { res.writeHead(403); return res.end(); }
