@@ -280,7 +280,7 @@ const PAGE = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
  select{background:#1e1e1e;border:1px solid #333;color:#eee;border-radius:6px;padding:4px 6px;font:12px system-ui;cursor:pointer}
  button:hover{background:#262626}
 </style></head><body>
-<header><b>Agent Hands</b><span id="u"></span><span id="fps">—</span>
+<header><b>Agent Hands</b><span style="flex:1"></span><span id="fps">—</span>
 <select id="q" title="Качество потока">
  <option value="hd">1080p, максимум деталей</option>
  <option value="balance">Баланс 1600</option>
@@ -288,11 +288,15 @@ const PAGE = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
 </select>
 <button id="rl" title="Перезагрузить страницу">⟳ Reload</button>
 <span id="owner">Агент управляет</span><button id="take">Забрать управление</button><button id="done" disabled>Готово</button></header>
-<div id="tabs"></div>
+<div style="display:flex;align-items:center;padding:4px 8px;gap:6px;background:#181b20"><div id="tabs" style="flex:1;min-width:0"></div><button id="newTab" disabled>＋ Новая вкладка</button></div>
+<form id="addressForm" style="display:flex;gap:6px;padding:6px 8px;background:#202329"><input id="address" aria-label="Адрес сайта" placeholder="Введите или вставьте адрес сайта" autocomplete="off" spellcheck="false" style="flex:1;min-width:0;padding:5px 10px" disabled><button id="go" disabled>Перейти</button></form>
+<div role="status" id="notice" style="padding:0 8px;color:#ffce94"></div>
 <div id="stage"><canvas id="c" tabindex="0" width="1280" height="720"></canvas><div id="hint">нет кадров</div></div>
 <script>
 const cv=document.getElementById('c'), ctx=cv.getContext('2d',{alpha:false});
-const uEl=document.getElementById('u'), fpsEl=document.getElementById('fps'), tabsEl=document.getElementById('tabs'), hint=document.getElementById('hint');
+const address=document.getElementById('address'), notice=document.getElementById('notice');
+let selectedTab=null, lastAddress='', editingAddress=false;
+const fpsEl=document.getElementById('fps'), tabsEl=document.getElementById('tabs'), hint=document.getElementById('hint');
 let frameTarget=null, geometry=null, remoteW=0, remoteH=0, heartbeat, finished=false;
 let ws=null, frames=0, t0=performance.now();
 
@@ -315,12 +319,14 @@ async function onMessage(ev){
       document.getElementById('owner').textContent=({human:'Вы управляете',waiting:'Завершается действие агента…',agent:'Агент управляет'})[m.owner];
       document.getElementById('take').disabled=m.owner!=='agent';
       document.getElementById('done').disabled=m.owner!=='human';
-      if(m.owner==='human') cv.focus();
+      for(const id of ['newTab','address','go']) document.getElementById(id).disabled=m.owner!=='human';
+      if(m.owner==='human' && !address.value) address.focus();
     }
-    else if(m.t==='error'){hint.textContent=m.text;}
+    else if(m.t==='error'){notice.textContent=m.text;}
     else if(m.t==='tabs'){ renderTabs(m.tabs); }
     else if(m.t==='cur'){ cv.style.cursor=m.v; }
-    else if(m.t==='url'){ uEl.textContent=m.v; }
+    else if(m.t==='navigated'){editingAddress=false;cv.focus();}
+    else if(m.t==='focusAddress'){address.focus();address.select();}
     return;
   }
   // бинарный кадр: держим только последний, чтобы не копить задержку
@@ -342,11 +348,16 @@ async function onMessage(ev){
 }
 
 function renderTabs(tabs){
+  const current=tabs.find(tab=>tab.current);
+  const url=current?.url==='about:blank'?'':(current?.url || '');
+  if(current?.id!==selectedTab || !editingAddress) address.value=url;
+  selectedTab=current?.id; lastAddress=url;
   tabsEl.innerHTML='';
   tabs.forEach((t,i)=>{
-    const b=document.createElement('div');
+    const b=document.createElement('button');
+    b.type='button';
     b.className='tb'+(t.current?' on':'');
-    b.textContent=(i+1)+'. '+(t.title||t.url||'вкладка');
+    b.textContent=(i+1)+'. '+(t.url==='about:blank'?'Новая вкладка':t.title||t.url||'Вкладка');
     b.title=t.url;
     b.onclick=()=>send({t:'tab',id:t.id});
     tabsEl.appendChild(b);
@@ -396,6 +407,7 @@ window.addEventListener('keyup',(e)=>{
   send({t:'k',phase:'up',key:e.key,code:e.code,kc:e.keyCode,mod:mods(e)});
 },true);
 window.addEventListener('paste',(e)=>{
+  if(document.activeElement!==cv) return;
   const t=(e.clipboardData||window.clipboardData).getData('text');
   if(t){ send({t:'paste',text:t}); e.preventDefault(); }
 });
@@ -405,6 +417,15 @@ const savedQ=localStorage.getItem('ah_q');
 qSel.value=savedQ || ${JSON.stringify(Object.keys(PRESETS).find(key => PRESETS[key].maxWidth === cast.maxWidth))};
 qSel.onchange=()=>{ localStorage.setItem('ah_q',qSel.value); send({t:'cast',preset:qSel.value}); };
 
+address.oninput=()=>{editingAddress=true;notice.textContent='';};
+address.onkeydown=e=>{if(e.key==='Escape'){editingAddress=false;address.value=lastAddress;cv.focus();}};
+document.getElementById('newTab').onclick=()=>{editingAddress=false;notice.textContent='';send({t:'newTab'});};
+document.getElementById('addressForm').onsubmit=e=>{
+  e.preventDefault();
+  if(!address.value.trim()) return;
+  notice.textContent='';
+  send({t:'navigate',tab:selectedTab,url:address.value.trim()});
+};
 document.getElementById('rl').onclick=()=>send({t:'reload'});
 document.getElementById('take').onclick=()=>send({t:'take'});
 document.getElementById('done').onclick=async()=>{
@@ -419,8 +440,9 @@ document.getElementById('done').onclick=async()=>{
 connect();
 </script></body></html>`;
 
+const cookiePrefix = `ah_viewer_${PORT}=`;
 const cookieOf = (req) => (req.headers.cookie || '').split(';').map((s) => s.trim())
-  .find((s) => s.startsWith('v='))?.slice(2);
+  .find((s) => s.startsWith(cookiePrefix))?.slice(cookiePrefix.length);
 
 function sameOrigin(req) {
   const o = req.headers.origin || '';
@@ -450,7 +472,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
-        'set-cookie': `v=${client}; HttpOnly; SameSite=Strict; Path=/`
+        'set-cookie': `${cookiePrefix}${client}; HttpOnly; SameSite=Strict; Path=/`
       });
       return res.end(PAGE);
     }
@@ -511,6 +533,24 @@ wss.on('connection', async (ws) => {
         const pages = await listPages();
         if (pages.some(page => page.id === m.id)) await attach(m.id);
         await pushTabs();
+      } else if (m.t === 'newTab') {
+        const c = await connectCDP();
+        const result = await c.send('Target.createTarget', { url: 'about:blank' });
+        await attach(result.result.targetId);
+        await pushTabs();
+        sendJson({ t: 'focusAddress' });
+      } else if (m.t === 'navigate') {
+        if (!session || m.tab !== session.targetId) throw new Error('Выберите вкладку или нажмите «Новая вкладка».');
+        const raw = String(m.url || '').trim();
+        let address;
+        try {
+          address = new URL(/^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : 'https://' + raw);
+          if (!['https:', 'http:'].includes(address.protocol) || !raw) throw new Error();
+        } catch { throw new Error('Введите адрес сайта, например https://example.org'); }
+        const { result } = await cdp.send('Page.navigate', { url: address.href }, session.sessionId);
+        if (result.errorText) throw new Error('Не удалось открыть адрес: ' + result.errorText);
+        sendJson({ t: 'navigated' });
+        await pushTabs();
       } else if (m.t === 'cast') {
         if (!Object.hasOwn(PRESETS, m.preset)) return;
         const next = PRESETS[m.preset];
@@ -545,7 +585,7 @@ async function pushTabs() {
     const pages = await listPages();
     const tabs = pages.map((p) => ({ id: p.id, title: p.title, url: p.url, current: p.id === currentTarget }));
     sendJson({ t: 'tabs', tabs });
-    sendJson({ t: 'url', v: tabs.find(tab => tab.current)?.url || '' });
+
   } catch { /* CDP мигнул */ }
 }
 

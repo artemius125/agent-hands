@@ -22,6 +22,11 @@ async function waitFor(read) {
   const args = { executablePath: process.env.CHROMIUM_PATH };
   const stateFile = join(dir, 'viewer.json');
   process.env.AGENT_HANDS_LOCK = join(dir, 'control');
+  const site = require('node:http').createServer((req,res) => {
+    res.setHeader('Content-Type','text/html; charset=utf-8');
+    res.end('<title>Проверка адреса</title><p>Открыто</p>');
+  });
+  await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));
   let target, viewer, server;
   try {
     target = await chromium.launchPersistentContext(join(dir, 'browser'), {
@@ -68,6 +73,17 @@ async function waitFor(read) {
         }, i % 2 === 0, { timeout: 4000 });
       }
     }
+    const originalTab = await ui.locator('#tabs .on').innerText();
+    await ui.getByRole('button', {name:'Новая вкладка',exact:false}).last().click();
+    const address = ui.getByRole('textbox',{name:'Адрес сайта'});
+    await ui.waitForFunction(()=>document.activeElement.id==='address');
+    const url = 'http://127.0.0.1:' + site.address().port + '/';
+    await address.fill(url);
+    await address.press('Enter');
+    await ui.locator('#tabs .on').filter({hasText:'Проверка адреса'}).waitFor();
+    assert.equal(await address.inputValue(),url);
+    await ui.locator('#tabs').getByRole('button',{name:originalTab.replace(/^\d+\. /,''),exact:false}).first().click();
+    await waitFor(()=>address.inputValue().then(value=>value===''));
     const endpoint = new URL('/state', state.url);
     await ui.goto('about:blank');
     await waitFor(async () => !(await (await fetch(endpoint)).json()).capturing);
@@ -81,6 +97,7 @@ async function waitFor(read) {
     assert.equal(resumed, true);
     console.log('Passed: scaled clicks, in-flight agent step, manual takeover, reconnect, release.');
   } finally {
+    site.close();
     server?.kill();
     await viewer?.close();
     await target?.close();
