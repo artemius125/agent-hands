@@ -1,0 +1,20 @@
+# данные браузера и рантайм
+profile/
+*.log
+Singleton*
+
+# зависимости
+node_modules/
+driver/node_modules/
+
+# артефакты прогонов
+*.png
+*.jpg
+/tmp/
+
+# секреты и локальные настройки
+.env
+*.local.json
+.env.*
+*.webp
+*.jpeg

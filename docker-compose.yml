@@ -1,0 +1,16 @@
+services:
+  browser:
+    build: .
+    image: agent-hands:dev
+    init: true
+    shm_size: "1g"
+    environment:
+      TZ: "${BROWSER_TZ:-Etc/UTC}"
+      CDP_RELAY_PORT: "9223"
+      XVFB_SCREEN: "1680x1050x24"
+    ports:
+      # только loopback: наружу CDP не отдаём
+      - "127.0.0.1:9223:9223"
+    volumes:
+      - ./profile:/profile
+    restart: unless-stopped
