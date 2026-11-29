@@ -10,6 +10,7 @@
 //
 // Запуск: CDP_URL=http://127.0.0.1:9223 node viewer/live.js [port]
 const { acquireControl } = require('../control');
+const { accessNotice } = require('./access-notice');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -439,8 +440,10 @@ const server = http.createServer(async (req, res) => {
       return res.end(PAGE);
     }
     if (given) {
-      if (!alive) { res.writeHead(410); return res.end('Доступ закрыт'); }
-      if (tokenUsed || given !== token) { res.writeHead(410); return res.end('Ссылка уже использована'); }
+      if (revokedAt) return accessNotice(res, 410, 'Сеанс просмотра завершён');
+      if (!alive) return accessNotice(res, 410, 'Срок действия ссылки истёк');
+      if (given !== token) return accessNotice(res, 401, 'Ссылка недействительна');
+      if (tokenUsed) return accessNotice(res, 410, 'Одноразовая ссылка уже использована');
       tokenUsed = true;
       client = crypto.randomBytes(12).toString('base64url');
       lastSeen = Date.now();
@@ -451,8 +454,7 @@ const server = http.createServer(async (req, res) => {
       });
       return res.end(PAGE);
     }
-    res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
-    return res.end('Нужна одноразовая ссылка');
+    return accessNotice(res, 401, 'Для входа нужна одноразовая ссылка');
   }
 
   if (url.pathname === '/revoke') {
