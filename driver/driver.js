@@ -2,6 +2,7 @@
 // Свой браузер не запускает. Все действия — человеческие: кривая мыши,
 // посимвольный ввод, паузы, скролл колесом.
 const { chromium } = require('patchright');
+const { observePage } = require('./observe');
 
 const CDP_URL = process.env.CDP_URL || 'http://127.0.0.1:9222';
 
@@ -70,104 +71,6 @@ async function humanScroll(page, dy = 600) {
   await pause(200, 500);
 }
 
-// ---------- сценарии площадок ----------
-const SITES = {
-  avito: {
-    name: 'Avito',
-    searchUrl: (q) => `https://www.avito.ru/all?q=${encodeURIComponent(q)}`,
-    items: '[data-marker="item"]',
-    title: '[itemprop="name"], [data-marker="item-title"]',
-    price: '[itemprop="price"], [data-marker="item-price"]',
-    link: 'a[data-marker="item-title"], a[itemprop="url"]'
-  },
-  ozon: {
-    name: 'Ozon',
-    searchUrl: (q) => `https://www.ozon.ru/search/?text=${encodeURIComponent(q)}&from_global=true`,
-    items: 'a[href*="/product/"]'
-  }
-};
-
-async function search(page, siteId, query) {
-  const site = SITES[siteId];
-  if (!site) throw new Error('неизвестная площадка: ' + siteId);
-  await page.goto(site.searchUrl(query), { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await pause(1200, 2200);
-  await page.waitForSelector(site.items, { timeout: 45000 });
-  await humanScroll(page, 300);
-  return site;
-}
-
-async function listResults(page, siteId, limit = 5) {
-  if (siteId === 'ozon') return listOzon(page, limit);
-  const site = SITES[siteId];
-  if (!site) throw new Error('неизвестная площадка: ' + siteId);
-  const items = page.locator(site.items);
-  const total = await items.count();
-  const out = [];
-  for (let i = 0; i < Math.min(total, limit); i++) {
-    const it = items.nth(i);
-    const title = (await it.locator(site.title).first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-    const price = (await it.locator(site.price).first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-    const href = await it.locator(site.link).first().getAttribute('href').catch(() => null);
-    out.push({ i, title: title.slice(0, 90), price, url: href });
-  }
-  return { total, items: out };
-}
-
-// Ozon: вёрстка на CSS-модулях, поэтому карточки собираем по ссылкам и тексту.
-async function listOzon(page, limit = 5) {
-  const raw = await page.evaluate((lim) => {
-    const seen = new Map();
-    for (const a of document.querySelectorAll('a[href*="/product/"]')) {
-      const href = a.getAttribute('href');
-      const key = href ? href.split('?')[0] : null;
-      if (!key) continue;
-      let title = '';
-      for (const sp of a.querySelectorAll('span')) {
-        const t = (sp.innerText || '').replace(/\s+/g, ' ').trim();
-        if (t.length > title.length) title = t;
-      }
-      if (!title) title = (a.innerText || '').replace(/\s+/g, ' ').trim();
-      if (title.length < 10) continue;
-      let tile = a;
-      for (let up = 0; up < 6 && tile; up++) {
-        if ((tile.innerText || '').includes('₽')) break;
-        tile = tile.parentElement;
-      }
-      const priceMatch = (tile?.innerText || '').match(/(\d[\d\s\u00a0]*)\s?₽/);
-      const prev = seen.get(key);
-      if (prev && prev.title.length >= title.length) continue;
-      seen.set(key, {
-        title: title.slice(0, 120),
-        price: priceMatch ? priceMatch[0].replace(/\s+/g, ' ').trim() : '',
-        url: key
-      });
-      if (seen.size >= lim * 12) break;
-    }
-    return [...seen.values()];
-  }, limit);
-  return { total: raw.length, items: raw.slice(0, limit).map((x, i) => ({ i, ...x })) };
-}
-
-async function openItem(page, siteId, index = 0) {
-  const site = SITES[siteId];
-  if (!site) throw new Error('неизвестная площадка: ' + siteId);
-  // Для Ozon site.items — это и есть ссылка на товар; вкладывать link в неё нельзя.
-  const link = siteId === 'ozon'
-    ? page.locator(site.items).nth(index)
-    : page.locator(site.items).nth(index).locator(site.link).first();
-  await humanClick(page, link);
-  await page.waitForLoadState('domcontentloaded', { timeout: 60000 });
-  await pause(800, 1600);
-  const title = (await page.locator('h1').first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-  const price = siteId === 'ozon'
-    ? (await page.locator('[data-widget="webPrice"]').first().innerText().catch(() => ''))
-        .replace(/\s+/g, ' ').trim()
-    : (await page.locator('[itemprop="price"], [data-marker="item-view/item-price"]').first().innerText().catch(() => ''))
-        .replace(/\s+/g, ' ').trim();
-  return { url: page.url(), title, price };
-}
-
 // Состояние сессии без попытки входа: есть ли кнопка «Войти» в шапке.
 async function sessionState(page) {
   return page.evaluate(() => ({
@@ -180,5 +83,5 @@ async function sessionState(page) {
 
 module.exports = {
   connect, pause, humanMove, humanClick, humanType, humanScroll,
-  search, listResults, openItem, sessionState, SITES, CDP_URL
+  sessionState, observePage, CDP_URL
 };

@@ -23,21 +23,28 @@ export CDP_URL=http://127.0.0.1:9223
 ```js
 const d = require('./driver');
 
-const { browser, context } = await d.connect(CDP_URL);
+const { context } = await d.connect();
 const page = await context.newPage();
-
-await d.search(page, 'ozon', 'iphone 13');        // поиск
-const list = await d.listResults(page, 'ozon', 5); // карточки: title, price, url
-const item = await d.openItem(page, 'ozon', 0);    // открыть первую
+await page.setContent('<input aria-label="Запрос"><button>Далее</button>');
 
 await d.humanMove(page, 400, 300);   // кривая мыши
-await d.humanClick(page, 'button');  // клик по селектору/locator
 await d.humanType(page, 'input', 'текст');
+await d.humanClick(page, 'button');
 await d.humanScroll(page, 600);
-await d.sessionState(page);          // есть ли кнопка «Войти»
+await page.close();
 ```
 
-`SITES`: `avito`, `ozon`. Для Ozon `openItem` кликает саму ссылку карточки (не вложенный `<a>`).
+Поиск, выбор ссылок и сравнение результатов реализует агент, использующий драйвер.
+
+## Чтение страницы
+
+`observePage(page)` возвращает снимок с полями `overview`, `readRegion` и `dispose`. В обзоре есть заголовок документа, URL и до 30 элементов основной области в порядке DOM. Для ссылки доступны подпись, абсолютный HTTP(S)-адрес и, где удалось выделить ближайший блок, его короткий текст.
+
+- `observePage(page, { scope: 'page' })` включает навигацию и подвал. По умолчанию драйвер читает основную область или содержимое body, если основная область отсутствует.
+- `limit` задаёт число элементов от 1 до 100. Если `overview.nextOffset` содержит число, передай его как `offset` следующего обзора. После изменения выдачи начни с первой страницы обзора.
+- `snapshot.readRegion(id)` читает до 2400 символов блока. У результата есть `text` и `nextOffset`. Продолжение читается через `readRegion(id, { offset, limit })`. Идентификатор 0 обозначает корневую область обзора.
+- Идентификаторы действуют внутри одного снимка. Текст области читается на момент вызова. После перехода или перерисовки получи новый обзор. Когда снимок больше не нужен, вызови `await snapshot.dispose()`.
+- Обзор охватывает отрисованный HTML основного документа, включая элементы ниже видимой части страницы. Содержимое iframe, canvas и закрытых shadow roots требует другого способа чтения.
 
 ## Проверки перед боем
 
@@ -45,7 +52,6 @@ await d.sessionState(page);          // есть ли кнопка «Войти�
 CDP_URL=http://127.0.0.1:9223 npm run canary   # patchright_hits: 0 — обязательно
 CDP_URL=http://127.0.0.1:9223 npm run smoke    # webdriver=false, WebGL, экран
 CDP_URL=http://127.0.0.1:9223 npm run ozon     # ok: true и настоящий заголовок
-npm run demo -- "iphone 13"                    # Avito: поиск → карточка
 ```
 
 `canary` — страница считает вызовы `Error.prepareStackTrace`. `0` — драйвер не включает

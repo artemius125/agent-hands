@@ -8,8 +8,7 @@
   "scripts": {
     "smoke": "node tests/smoke.js",
     "canary": "node tests/canary.js",
-    "ozon": "node tests/ozon.js",
-    "demo": "node examples/demo.js"
+    "ozon": "node tests/ozon.js"
   },
   "dependencies": {
     "patchright": "^1.64.3"
