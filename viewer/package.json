@@ -1,0 +1,13 @@
+{
+  "name": "agent-hands-viewer",
+  "private": true,
+  "version": "1.4.0",
+  "description": "Живой просмотр браузера агента: CDP-скринкаст по WebSocket, реальные мышь и клавиатура",
+  "type": "commonjs",
+  "scripts": {
+    "live": "node live.js"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
+}
