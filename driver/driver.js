@@ -2,7 +2,7 @@
 // Свой браузер не запускает. Все действия — человеческие: кривая мыши,
 // посимвольный ввод, паузы, скролл колесом.
 const { chromium } = require('patchright');
-const { withAgentControl } = require('../control');
+const { withAgentControl, lastHandoff } = require('../control');
 const { observePage } = require('./observe');
 
 const CDP_URL = process.env.CDP_URL || 'http://127.0.0.1:9222';
@@ -19,6 +19,24 @@ async function connect(cdpUrl = CDP_URL) {
   const browser = await chromium.connectOverCDP(cdpUrl);
   const context = browser.contexts()[0] ?? (await browser.newContext());
   return { browser, context };
+}
+
+async function resumePage(context, { onWait } = {}) {
+  return withAgentControl(async () => {
+    const handoff = await lastHandoff();
+    if (!handoff?.targetId) throw new Error('Нет выбранной вкладки. Запросите ручной выбор вкладки.');
+    for (const page of context.pages()) {
+      if (page.isClosed()) continue;
+      const session = await context.newCDPSession(page);
+      try {
+        const { targetInfo } = await session.send('Target.getTargetInfo');
+        if (targetInfo.targetId === handoff.targetId) {
+          return { page, handoff, snapshot: await observePage(page) };
+        }
+      } finally { await session.detach().catch(() => {}); }
+    }
+    throw new Error('Выбранная вкладка закрыта. Запросите ручной выбор вкладки.');
+  }, { acceptHandoff: true, onWait });
 }
 
 async function humanMove(page, x, y) {
@@ -83,7 +101,7 @@ async function sessionState(page) {
 }
 
 module.exports = {
-  connect, pause, withAgentControl,
+  connect, pause, withAgentControl, lastHandoff, resumePage,
   humanMove: (...args) => withAgentControl(() => humanMove(...args)),
   humanClick: (...args) => withAgentControl(() => humanClick(...args)),
   humanType: (...args) => withAgentControl(() => humanType(...args)),

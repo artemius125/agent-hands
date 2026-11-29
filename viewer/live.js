@@ -9,7 +9,7 @@
 //     Input.dispatch*, страница видит isTrusted=true.
 //
 // Запуск: CDP_URL=http://127.0.0.1:9223 node viewer/live.js [port]
-const { acquireControl } = require('../control');
+const { acquireControl, recordHandoff, profilePath } = require('../control');
 const { accessNotice } = require('./access-notice');
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -17,7 +17,7 @@ const fs = require('node:fs');
 const { WebSocketServer } = require('ws');
 
 const CDP = process.env.CDP_URL || 'http://127.0.0.1:9222';
-const PORT = Number(process.argv[2] || process.env.VIEWER_PORT || 8099);
+const PORT = Number(process.argv.slice(2).find(value => value !== '--wait') || process.env.VIEWER_PORT || 8099);
 const BIND = process.env.VIEWER_BIND || '127.0.0.1';
 const STATE = process.env.VIEWER_STATE || '/tmp/agent-hands-viewer.json';
 const TTL_MS = Number(process.env.VIEWER_TTL || 15 * 60 * 1000);
@@ -45,6 +45,12 @@ let currentTarget = process.env.VIEWER_TARGET || null;
 let releaseViewer = null;
 let releaseControl = null;
 let requesting = false;
+let originalTarget = null;
+let finishing = false;
+let recoveryDisabled = false;
+let reopening = false;
+const recoveryKey = crypto.randomBytes(32).toString('hex');
+const recoveryFile = profilePath() + '.html';
 let work = Promise.resolve();
 function enqueue(action) {
   const result = work.then(action);
@@ -62,6 +68,11 @@ async function takeControl() {
     const release = await acquireControl({ timeout: 8 });
     if (revokedAt) await release();
     else {
+      originalTarget = currentTarget;
+      try {
+        await recordHandoff({ id: crypto.randomUUID(), manual: true, originalTarget });
+      } catch (error) { await release(); throw error; }
+      if (revokedAt) { await release(); return; }
       releaseControl = release;
       if (currentTarget && session) {
         await cdp.send('Target.activateTarget', { targetId: currentTarget });
@@ -75,15 +86,25 @@ async function takeControl() {
   }
 }
 async function finish() {
-  revokedAt ||= Date.now();
-  client = null;
-  for (const ws of sockets) ws.close();
-  await enqueue(async () => {
-    await detach();
-    if (releaseControl) await releaseControl();
-    releaseControl = null;
-    if (releaseViewer) await releaseViewer();
-    releaseViewer = null;
+  return enqueue(async () => {
+    if (revokedAt) return;
+    finishing = true;
+    try {
+      if (releaseControl) {
+        const pages = await listPages().catch(() => []);
+        const selected = pages.find(p => p.id === currentTarget);
+        await recordHandoff({ id: crypto.randomUUID(), targetId: selected?.id || null,
+          url: selected?.url || null, originalTarget, originalOpen: pages.some(p => p.id === originalTarget) });
+      }
+      revokedAt = Date.now();
+      client = null;
+      for (const ws of sockets) ws.close();
+      await detach();
+      if (releaseControl) await releaseControl();
+      releaseControl = null;
+      if (releaseViewer) await releaseViewer();
+      releaseViewer = null;
+    } finally { finishing = false; }
   });
 }
 let lastSize = { w: 0, h: 0 };
@@ -307,6 +328,7 @@ const PAGE = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
  button{background:#1e1e1e;border:1px solid #333;color:#eee;border-radius:6px;padding:4px 9px;cursor:pointer;font:12px system-ui}
  select{background:#1e1e1e;border:1px solid #333;color:#eee;border-radius:6px;padding:4px 6px;font:12px system-ui;cursor:pointer}
  button:hover{background:#262626}
+ details{position:relative}summary{cursor:pointer;padding:5px}.settings{position:absolute;z-index:2;padding:10px;background:#252930;border-radius:6px;display:grid;gap:6px}
  header{justify-content:space-between;flex-wrap:wrap}
  .strip,form,.session{display:flex;align-items:center;gap:5px}
  .strip{padding:4px 8px 0;background:#141414}
@@ -319,15 +341,16 @@ const PAGE = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
  #address{flex:1;min-width:0;border:1px solid #56606d;border-radius:20px;background:#191c20;color:white;padding:7px 14px;font:14px system-ui}
  button:disabled{opacity:.48;cursor:default}
 </style></head><body>
-<header><b>Agent Hands</b><div class="session"><span id="fps">—</span>
+<header><b>Agent Hands</b><details><summary>Изображение</summary><div class="settings"><span id="fps">—</span>
 <select id="q" title="Качество потока">
- <option value="hd">1080p</option><option value="balance">Баланс 1600</option><option value="fast">Скорость 1280</option>
-</select></div><div class="session"><span id="owner" role="status" aria-live="polite">Подключаемся…</span><button id="take" disabled>Забрать управление</button><button id="done" disabled>Готово</button></div></header>
+ <option value="hd">До 1920 px</option><option value="balance">До 1600 px</option><option value="fast">До 1280 px</option>
+</select></div></details><div class="session"><span id="owner" role="status" aria-live="polite">Подключаемся…</span><button id="take" disabled>Забрать управление</button><button id="done" disabled>Готово — вернуть агенту</button></div></header>
 <div class="strip"><div id="tabs" aria-label="Вкладки"></div><button id="newTab" type="button" title="Новая вкладка" aria-label="Новая вкладка" disabled>＋</button></div>
 <form id="addressForm"><button id="back" type="button" title="Назад" disabled>←</button><button id="forward" type="button" title="Вперёд" disabled>→</button><button id="rl" type="button" title="Обновить страницу" disabled>⟳</button><input id="address" aria-label="Адрес сайта или запрос в Google" placeholder="Поиск в Google или адрес сайта" autocomplete="off" spellcheck="false" disabled><button id="go" disabled>Перейти</button></form>
 <div role="status" id="notice" style="padding:0 8px;color:#ffce94"></div>
 <div id="stage"><textarea id="ime" aria-label="Ввод на удалённой странице" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none"></textarea><canvas id="c" tabindex="0" width="1280" height="720"></canvas><div id="hint">нет кадров</div></div>
 <script>
+history.replaceState(null,'','/');
 const cv=document.getElementById('c'), ctx=cv.getContext('2d',{alpha:false});
 const ime=document.getElementById('ime');
 const address=document.getElementById('address'), notice=document.getElementById('notice');
@@ -342,8 +365,9 @@ function connect(){
   ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
   ws.binaryType='blob';
   ws.onopen=()=>{ hint.textContent='подключено'; if(savedQ) send({t:'cast',preset:savedQ}); heartbeat=setInterval(()=>send({t:'ping'}),5000); };
-  ws.onclose=()=>{
+  ws.onclose=(event)=>{
     clearInterval(heartbeat);
+    if(event.code===4001){document.body.textContent='Сеанс продолжен в другом окне.';return;}
     if(finished) return;
     document.getElementById('owner').textContent='Связь прервана';
     for(const id of ['take','done','newTab','address','go','rl','back','forward']) document.getElementById(id).disabled=true;
@@ -526,11 +550,46 @@ function sameOrigin(req) {
   return o === `http://127.0.0.1:${PORT}` || o === `http://localhost:${PORT}`;
 }
 
-const server = http.createServer(async (req, res) => {
+async function serve(req, res) {
   const url = new URL(req.url, 'http://x');
   const sid = cookieOf(req);
   const alive = !revokedAt && (Date.now() <= deadline || (client && (releaseControl || requesting)));
 
+  if (url.pathname === '/recover' && req.method === 'POST') {
+    let body = '';
+    for await (const chunk of req) {
+      if (body.length + chunk.length > 512) { res.writeHead(413); return res.end(); }
+      body += chunk;
+    }
+    const form = new URLSearchParams(body);
+    if (form.get('key') !== recoveryKey) return accessNotice(res, 403, 'Откройте личную страницу восстановления');
+    if (recoveryDisabled) return accessNotice(res, 410, 'Доступ отозван');
+    if (form.get('action') === 'done') {
+      if (!releaseControl) return accessNotice(res, 409, 'Сейчас управляет агент');
+      await finish();
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end('Готово. Управление возвращено агенту.');
+    }
+    if (form.get('action') !== 'resume') { res.writeHead(400); return res.end(); }
+    if (!alive) {
+      if (reopening) return accessNotice(res, 409, 'Сеанс уже открывается');
+      reopening = true;
+      try {
+        if (!releaseViewer) releaseViewer = await acquireControl({ viewer: true, timeout: 0 });
+        revokedAt = null;
+        currentTarget = null;
+        deadline = Date.now() + TTL_MS;
+      } catch { return accessNotice(res, 409, 'Для профиля открыт другой просмотрщик'); }
+      finally { reopening = false; }
+    }
+    for (const old of sockets) old.close(4001, 'Session moved');
+    client = crypto.randomBytes(12).toString('base64url');
+    tokenUsed = true;
+    lastSeen = Date.now();
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+      'set-cookie': `${cookiePrefix}${client}; HttpOnly; SameSite=Strict; Path=/` });
+    return res.end(PAGE);
+  }
   if (url.pathname === '/') {
     const given = url.searchParams.get('t');
     if (alive && client && sid === client) {
@@ -558,6 +617,7 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === '/revoke') {
     if (url.searchParams.get('k') !== adminKey) { res.writeHead(403); return res.end(); }
+    recoveryDisabled = true;
     await finish();
     res.writeHead(200); return res.end('closed');
   }
@@ -574,7 +634,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204); return res.end();
   }
   res.writeHead(404); res.end();
-});
+}
+const server = http.createServer((req, res) => serve(req, res).catch(() => {
+  if (!res.headersSent) res.writeHead(503);
+  res.end();
+}));
 
 // ---------- WebSocket ----------
 const wss = new WebSocketServer({ noServer: true });
@@ -591,11 +655,12 @@ server.on('upgrade', (req, sock, head) => {
 });
 
 wss.on('connection', async (ws) => {
+  ws.viewerClient = client;
   sockets.add(ws);
   lastSeen = Date.now();
 
   ws.on('message', (raw, isBinary) => {
-    if (revokedAt) return;
+    if (revokedAt || finishing || ws.viewerClient !== client) return;
     if (isBinary) return;
     let m;
     try { m = JSON.parse(raw.toString()); } catch { return; }
@@ -605,7 +670,7 @@ wss.on('connection', async (ws) => {
     if (m.t === 'take') { void takeControl(); return; }
     if (!releaseControl && !['tab','cast'].includes(m.t)) return;
     enqueue(async () => {
-      if (revokedAt || ws.readyState !== 1) return;
+      if (revokedAt || ws.readyState !== 1 || ws.viewerClient !== client) return;
       if (m.t === 'tab') {
         const pages = await listPages();
         if (pages.some(page => page.id === m.id)) await attach(m.id);
@@ -693,14 +758,25 @@ setInterval(() => {
 }, 3000);
 
 setInterval(() => {
-  if (!revokedAt && !requesting && !releaseControl && (Date.now() > deadline || (client && Date.now() - lastSeen > IDLE_MS))) {
+  if (releaseViewer && !revokedAt && !requesting && !releaseControl && (Date.now() > deadline || (client && Date.now() - lastSeen > IDLE_MS))) {
     finish().catch(console.error);
     console.log('viewer: сессия закрыта по простою');
   }
 }, 2000);
 
 (async () => {
-  releaseViewer = await acquireControl({ viewer: true, timeout: 0 });
+  const waitForViewer = process.argv.includes('--wait');
+  if (waitForViewer) {
+    fs.mkdirSync(require('node:path').dirname(recoveryFile), { recursive: true, mode: 0o700 });
+    try {
+      fs.writeFileSync(recoveryFile, `<!doctype html><html lang="ru"><meta charset="utf-8"><meta http-equiv="refresh" content="3">
+<title>Мой браузер</title><main style="max-width:36em;margin:12vh auto;font:18px system-ui">
+<h1>Мой браузер</h1><p>Нажмите «Готово» в предыдущем окне. Эта страница обновится автоматически.</p></main></html>`,
+        { flag: 'wx', mode: 0o600 });
+    } catch (error) { if (error.code !== 'EEXIST') throw error; }
+  }
+  releaseViewer = await acquireControl({ viewer: true, timeout: waitForViewer ? undefined : 0 });
+  deadline = Date.now() + TTL_MS;
   await connectCDP().catch((e) => console.error('viewer: CDP пока недоступен:', e.message));
   setInterval(() => {
     if (revokedAt) return;
@@ -708,6 +784,16 @@ setInterval(() => {
     if (!session) enqueue(pickPage);
   }, 5000);
   server.listen(PORT, BIND, () => {
+    const temp = recoveryFile + '.' + crypto.randomUUID();
+    fs.writeFileSync(temp, `<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Мой браузер · Agent Hands</title>
+<style>body{font:16px system-ui;max-width:38rem;margin:12vh auto;padding:1rem;color-scheme:light dark}button{padding:.6rem;margin:.3rem}</style>
+<h1>Мой браузер</h1><form method="post" action="http://127.0.0.1:${PORT}/recover">
+<input type="hidden" name="key" value="${recoveryKey}">
+<button name="action" value="resume">Продолжить мой сеанс</button><button name="action" value="done">Вернуть управление агенту</button></form></html>`,
+      { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temp, recoveryFile);
+    console.log('viewer: личная страница восстановления', recoveryFile);
     const s = writeState({ cdp: CDP });
     console.log(`viewer: ${s.url}`);
     console.log(`viewer: отзыв  curl "http://127.0.0.1:${PORT}/revoke?k=${adminKey}"`);

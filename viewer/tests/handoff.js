@@ -6,7 +6,7 @@ const { join } = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { chromium } = require('../../driver/node_modules/patchright');
-const { withAgentControl } = require('../../control');
+const { withAgentControl, observePage, resumePage } = require('../../driver/driver');
 
 async function waitFor(read) {
   for (let i = 0; i < 150; i++) {
@@ -24,6 +24,7 @@ async function waitFor(read) {
   process.env.AGENT_HANDS_LOCK = join(dir, 'control');
   const site = require('node:http').createServer((req,res) => {
     res.setHeader('Content-Type','text/html; charset=utf-8');
+    if (req.url === '/detail') return res.end('<title>Рубашка Б</title><main><article><h1>Рубашка Б</h1><p>3900 ₽ · доставка за неделю</p><button onclick="this.textContent=1">Выбрать</button></article></main>');
     res.end('<title>Проверка адреса</title><input style="position:fixed;left:30%;top:40%;width:40%" placeholder="Введите текст">');
   });
   await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));
@@ -36,13 +37,17 @@ async function waitFor(read) {
     const page = target.pages()[0];
     await page.setContent(`<style>body{background:white}</style>
       <button style="position:fixed;right:10px;bottom:15px"
-        onclick="document.body.style.background=document.body.style.background==='black'?'white':'black'">Target</button>`);
+        onclick="document.body.style.background=document.body.style.background==='black'?'white':'black'">Target</button><main>${['А','Б','В'].map((name,i)=>'<article><a href="http://127.0.0.1:'+site.address().port+'/'+['a','detail','c'][i]+'">Рубашка '+name+'</a></article>').join('')}</main>`);
+    const catalog = await observePage(page);
+    assert.equal(catalog.overview.items.filter(item=>item.url).length,3);
+    const chosen = catalog.overview.items.find(item=>item.label==='Рубашка Б');
     server = spawn(process.execPath, [require.resolve('../live')], { env: {
       ...process.env, CDP_URL: 'http://127.0.0.1:' + cdpPort, VIEWER_PORT: process.env.TEST_PORT || '18499', VIEWER_STATE: stateFile
     }, stdio: ['ignore', 'ignore', 'inherit'] });
     const state = await waitFor(() => readFile(stateFile, 'utf8').then(JSON.parse).catch(() => null));
     viewer = await chromium.launch(args);
-    const ui = await viewer.newPage({ viewport: { width: 920, height: 640 } });
+    const uiContext = await viewer.newContext({ viewport: { width: 920, height: 640 } });
+    const ui = await uiContext.newPage();
     await ui.goto(state.url);
     await ui.waitForFunction(() => document.querySelector('#hint').textContent === '');
     let endStep;
@@ -56,7 +61,11 @@ async function waitFor(read) {
     await step;
     await ui.getByText('Вы управляете', { exact: true }).waitFor();
     let resumed = false;
-    const queued = withAgentControl(() => { resumed = true; });
+    const queued = assert.rejects(withAgentControl(() => { resumed = true; }), {code:'HANDOFF_CHANGED'});
+    let waiting = false;
+    const continuation = resumePage(target,{onWait:()=>{waiting=true;}});
+    await waitFor(()=>waiting);
+    await ui.getByText('Изображение',{exact:true}).click();
     for (const quality of ['fast','hd']) {
       await ui.locator('#q').selectOption(quality);
       await ui.waitForFunction(q => document.querySelector('canvas').width === (q === 'fast' ? 1280 : 1600), quality);
@@ -73,6 +82,7 @@ async function waitFor(read) {
         }, i % 2 === 0, { timeout: 4000 });
       }
     }
+    await ui.getByText('Изображение',{exact:true}).click();
     const originalTab = await ui.locator('#tabs .on').innerText();
     await ui.getByRole('button', {name:'Новая вкладка',exact:false}).last().click();
     const address = ui.getByRole('textbox',{name:'Адрес сайта'});
@@ -113,8 +123,9 @@ async function waitFor(read) {
     await waitFor(()=>form.url()===url+'detail');
     await ui.locator('#tabs').getByRole('button',{name:originalTab.replace(/^\d+\. /,''),exact:false}).first().click();
     await waitFor(()=>address.inputValue().then(value=>value===''));
-    await ui.getByRole('button',{name:'Закрыть вкладку Проверка адреса'}).click();
-    await waitFor(()=>form.isClosed());
+    await ui.locator('#tabs .tb').filter({hasText:'Рубашка Б'}).click();
+    await ui.getByRole('button',{name:'Закрыть вкладку '+originalTab,exact:true}).click();
+    await waitFor(()=>page.isClosed());
     assert.equal(target.pages().length,1);
     const endpoint = new URL('/state', state.url);
     await ui.goto('about:blank');
@@ -128,10 +139,40 @@ async function waitFor(read) {
     await ui.goto(new URL('/', state.url).href);
     await ui.getByText('Вы управляете', { exact: true }).waitFor();
     assert.equal(resumed, false);
-    await ui.getByRole('button', { name: 'Готово' }).click();
+    const recoveryFile = require('node:url').pathToFileURL(process.env.AGENT_HANDS_LOCK+'.html').href;
+    const previous = await ui.context().newPage();
+    await ui.goto('about:blank');
+    await previous.goto(new URL('/', state.url).href);
+    await previous.getByText('Вы управляете',{exact:true}).waitFor();
+    await ui.context().clearCookies();
+    await ui.goto(recoveryFile);
+    await ui.getByRole('button',{name:'Продолжить мой сеанс'}).click();
+    await ui.getByText('Вы управляете',{exact:true}).waitFor();
+    await previous.getByText('Сеанс продолжен в другом окне.').waitFor();
+    await ui.getByRole('button', { name: /Готово/ }).click();
     await ui.getByText('Готово. Управление возвращено агенту.').waitFor();
     await queued;
-    assert.equal(resumed, true);
+    assert.equal(resumed, false);
+    const {page:selected, handoff, snapshot} = await continuation;
+    assert.equal(handoff.originalOpen,false);
+    assert.equal(handoff.url,chosen.url);
+    assert.equal(selected,form);
+    assert.equal(snapshot.overview.title,chosen.label);
+    assert.match((await snapshot.readRegion(0)).text,/3900 ₽ · доставка за неделю/);
+    await assert.rejects(catalog.click(chosen.id),{code:'HANDOFF_CHANGED'});
+    await catalog.dispose();
+    const item = snapshot.overview.items.find(x=>x.label==='Выбрать');
+    await snapshot.click(item.id);
+    assert.equal(await form.locator('button').innerText(),'1');
+    await assert.rejects(snapshot.click(item.id),/Page changed/);
+    await snapshot.dispose();
+    await ui.goto(recoveryFile);
+    await ui.getByRole('button',{name:'Продолжить мой сеанс'}).click();
+    await ui.getByRole('button',{name:'Забрать управление'}).click();
+    await ui.getByText('Вы управляете',{exact:true}).waitFor();
+    await ui.goto(recoveryFile);
+    await ui.getByRole('button',{name:'Вернуть управление агенту'}).click();
+    await ui.getByText('Готово. Управление возвращено агенту.').waitFor();
     console.log('Passed: scaled clicks, in-flight agent step, manual takeover, reconnect, release.');
   } finally {
     site.close();
