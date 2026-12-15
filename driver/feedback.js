@@ -1,4 +1,4 @@
-const { observePage } = require('./observe');
+const { observePage, checkExpected } = require('./observe');
 const { setTimeout: delay } = require('node:timers/promises');
 
 // Keep action results independent of snapshot-local ids. Do not copy field values,
@@ -124,50 +124,36 @@ async function watchDocument(page) {
   return () => handle ? bounded(stop(handle), 350).catch(() => 0) : 0;
 }
 
+const matches = checks => Object.values(checks).every(Boolean);
+
 async function settle(page, report, monitor, expect, timeoutMs, quietMs) {
   const end = performance.now() + timeoutMs;
   while (performance.now() < end && !page.isClosed()) {
     try {
-      const result = await bounded(page.evaluate(({ expect, quietMs, remaining }) => new Promise(resolve => {
-        let timer;
-        const observer = new MutationObserver(reset);
-        const deadline = setTimeout(() => finish(false), remaining);
-        function reset() {
-          clearTimeout(timer);
-          timer = setTimeout(() => finish(true), quietMs);
-        }
-        function finish(quiet) {
-          clearTimeout(deadline);
-          clearTimeout(timer);
-          observer.disconnect();
-          const checks = {};
-          if (expect.text) checks.text = !!document.body?.innerText.includes(expect.text);
-          if (expect.url) checks.url = location.href.includes(expect.url);
-          if (expect.selector) {
-            try {
-              checks.selector = Array.from(document.querySelectorAll(expect.selector))
-                .some(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
-            } catch { checks.selector = false; }
-          }
-          resolve({ checks, quiet });
-        }
+      // Fixed observation windows: a clock or carousel cannot postpone the
+      // next condition check indefinitely. Background traffic is diagnostic.
+      const ms = Math.min(quietMs, Math.ceil(end - performance.now()));
+      const quiet = await bounded(page.evaluate(ms => new Promise(resolve => {
+        let changed = false;
+        const observer = new MutationObserver(() => { changed = true; });
         observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-        reset();
-      }), { expect, quietMs, remaining: Math.max(1, end - performance.now() - 30) }), end - performance.now());
-      report.settled = result.quiet && monitor.quiet(quietMs);
-      if (report.checks) report.checks = result.checks;
-      if (report.settled && Object.values(result.checks).every(Boolean)) return;
+        setTimeout(() => { observer.disconnect(); resolve(!changed); }, ms);
+      }), ms), end - performance.now());
+      report.settled = ms === quietMs && quiet && monitor.quiet(quietMs);
+      if (report.checks) {
+        const checks = await bounded(checkExpected(page, expect), end - performance.now());
+        if (matches(checks)) return;
+      } else if (report.settled) return;
     } catch {
-      // Navigation can destroy the old execution context. Retry only the read.
+      // Navigation may destroy a read. Never retry the action.
       report.settled = false;
-      if (report.checks) report.checks = Object.fromEntries(Object.keys(expect).map(k => [k, false]));
+      await delay(Math.max(0, Math.min(40, end - performance.now())));
     }
-    await delay(Math.min(40, Math.max(0, end - performance.now())));
   }
 }
 
 async function observeAction(page, beforeOverview, execute, options = {}) {
-  const { expect = {}, timeoutMs = 1800, quietMs = 180, snapshotMs = 3000 } = options;
+  const { expect = {}, timeoutMs = Object.keys(expect ?? {}).length ? 8000 : 1800, quietMs = 180, snapshotMs = 3000 } = options;
   if (![timeoutMs, quietMs, snapshotMs].every(ms => Number.isInteger(ms) && ms > 0 && ms <= 30000)) {
     throw new RangeError('Feedback timeouts must be integers between 1 and 30000 ms');
   }
@@ -182,19 +168,25 @@ async function observeAction(page, beforeOverview, execute, options = {}) {
     pageErrors: 0, navigations: 0, popups: 0,
   };
   if (Object.keys(expect).length) report.checks = Object.fromEntries(Object.keys(expect).map(k => [k, false]));
+  if (options.skipIfMet && !report.checks) throw new TypeError('skipIfMet requires expect');
   const finishErrors = await watchDocument(page);
   const events = monitor(page, report);
   let snapshot = null;
   try {
-    await execute();
-    await settle(page, report, events, expect, timeoutMs, quietMs);
-    if (report.checks) report.status = Object.values(report.checks).every(Boolean) ? 'verified' : 'unverified';
+    if (options.skipIfMet && matches(await bounded(checkExpected(page, expect, true), timeoutMs))) {
+      report.skipped = true;
+    } else {
+      await execute();
+      await settle(page, report, events, expect, timeoutMs, quietMs);
+    }
     try {
-      snapshot = await bounded(observePage(page, options.observe), snapshotMs, late => late.dispose());
+      snapshot = await bounded(observePage(page, options.observe, expect), snapshotMs, late => late.dispose());
+      if (report.checks) report.checks = snapshot.checks;
       report.diff = diff(beforeOverview, snapshot.overview);
     } catch {
       report.observationError = page.isClosed() ? 'PAGE_CLOSED' : 'OBSERVATION_FAILED';
     }
+    if (report.checks) report.status = matches(report.checks) ? 'verified' : 'unverified';
     return { snapshot, report };
   } finally {
     events.stop();

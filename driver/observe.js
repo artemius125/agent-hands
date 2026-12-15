@@ -2,7 +2,22 @@ const { withAgentControl, lastHandoff, changed } = require('../control');
 
 // Runs inside each frame. Keep DOM identities and stale-action guards in the
 // document, never serialize form secrets into a public snapshot.
-function capture({ scope, max }) {
+function capture({ scope, max, expect, checksOnly, strictSelector }) {
+  // Evaluate the final postcondition in the same JS turn as the main DOM
+  // snapshot. An earlier poll may have seen a different render or document.
+  const checks = {};
+  if (expect?.text) checks.text = !!document.body?.innerText.includes(expect.text);
+  if (expect?.url) checks.url = location.href.includes(expect.url);
+  if (expect?.selector) {
+    try {
+      checks.selector = Array.from(document.querySelectorAll(expect.selector))
+        .some(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
+    } catch {
+      if (strictSelector) throw new Error('Invalid expect.selector');
+      checks.selector = false;
+    }
+  }
+  if (checksOnly) return checks;
   const compact = text => (text || '').replace(/\s+/g, ' ').trim();
   const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
   const main = [...document.querySelectorAll('main,[role="main"]')].find(visible);
@@ -45,12 +60,19 @@ function capture({ scope, max }) {
       el.getAttribute('aria-expanded'), el.getAttribute('aria-pressed'),
       el.selectedOptions && Array.from(el.selectedOptions, o => o.index)]);
     const before = fingerprint();
+    const rect = el.getBoundingClientRect();
+    const left = rect.left + scrollX, top = rect.top + scrollY;
+    const moved = () => {
+      const now = el.getBoundingClientRect();
+      return Math.abs(now.left + scrollX - left) > 1 || Math.abs(now.top + scrollY - top) > 1 ||
+        Math.abs(now.width - rect.width) > 1 || Math.abs(now.height - rect.height) > 1;
+    };
     const check = (strict = true) => {
       if (!el.isConnected || !region.contains(el) || location.href !== docURL || (url && el.href !== url) ||
-          (strict && before !== fingerprint())) throw new Error('Page changed; take a new observation');
+          (strict && (!visible(el) || el.closest('[inert],[aria-hidden=true]') ||
+            before !== fingerprint() || moved()))) throw new Error('Page changed; take a new observation');
       return el;
     };
-    const rect = el.getBoundingClientRect();
     const box = [rect.x, rect.y, rect.width, rect.height].map(Math.round).join(',');
     const role = el.getAttribute('role')?.trim().split(/\s+/)[0]?.slice(0, 50) || undefined;
     const item = { kind: role || el.localName, role, label: label().slice(0, 100),
@@ -73,8 +95,11 @@ function capture({ scope, max }) {
     // could incorrectly end pagination before the rest of the parent frame.
     if (!frame && ++localCount === max) break;
   }
-  return { records, root, docURL, title: document.title };
+  return { records, root, docURL, title: document.title, checks };
 }
+
+const checkExpected = (page, expect, strictSelector = false) =>
+  page.evaluate(capture, {expect, checksOnly:true, strictSelector});
 
 // Use Playwright's computed ARIA semantics, including name-from-content.
 // A box match is only a hint for annotation. Never target by geometry.
@@ -104,7 +129,7 @@ function enrich(item, node) {
   }
 }
 
-async function observePage(page, { offset = 0, limit = 30, scope = 'main', maxChars = 30000 } = {}) {
+async function observePage(page, { offset = 0, limit = 30, scope = 'main', maxChars = 30000 } = {}, expect) {
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) ||
       limit < 1 || limit > 100 || !['main', 'page'].includes(scope) ||
       !Number.isSafeInteger(maxChars) || maxChars < 512) throw new RangeError('Invalid observation range or scope');
@@ -113,21 +138,23 @@ async function observePage(page, { offset = 0, limit = 30, scope = 'main', maxCh
   const dispose = async () => { await Promise.all(handles.map(h => h.dispose())); };
   let skip = offset, remaining = maxChars - 2;
   const overview = { items, nextOffset: null };
-  async function collect(frame, depth) {
-    const handle = await frame.evaluateHandle(capture, { scope, max: skip + limit + 1 });
+  let checks;
+  async function collect(frame, depth, ancestors = []) {
+    const handle = await frame.evaluateHandle(capture, { scope, max: skip + limit + 1, expect: depth ? undefined : expect });
     handles.push(handle);
-    const { title, docURL, metas } = await handle.evaluate(s => ({
-      title: s.title, docURL: s.docURL, metas: s.records.map(r => r.meta)
+    const { title, docURL, metas, checks: currentChecks } = await handle.evaluate(s => ({
+      title: s.title, docURL: s.docURL, metas: s.records.map(r => r.meta), checks:s.checks
     }));
+    if (!depth) checks = currentChecks;
     if (!depth) Object.assign(overview, { title, url: docURL });
     const ax = await semantics(frame).catch(() => { overview.partialAX = true; return new Map(); });
     for (const [index, meta] of metas.entries()) {
       if (meta.frame) {
-        const element = await handle.evaluateHandle((s, i) => s.records[i].check(), index);
+        const element = await handle.evaluateHandle((s, i) => s.records[i].check(false), index);
         try {
           const child = await element.asElement().contentFrame();
           if (child) {
-            if (await collect(child, depth + 1)) return true;
+            if (await collect(child, depth + 1, [...ancestors, {handle,index}])) return true;
             continue;
           }
         } finally { await element.dispose(); }
@@ -156,7 +183,7 @@ async function observePage(page, { offset = 0, limit = 30, scope = 'main', maxCh
       }
       remaining -= cost;
       items.push(item);
-      entries.push({ handle, index });
+      entries.push({ handle, index, ancestors });
     }
     return false;
   }
@@ -165,13 +192,19 @@ async function observePage(page, { offset = 0, limit = 30, scope = 'main', maxCh
     return entries[id - 1];
   }
   async function withElement(id, fn) {
-    const { handle, index } = entry(id);
+    const { handle, index, ancestors } = entry(id);
     return withAgentControl(async () => {
       const handoff = await lastHandoff();
       if (generation !== handoff?.id) throw changed(handoff);
       if (page.url() !== overview.url) throw new Error('Page changed; take a new observation');
+      const verifyFrames = () => Promise.all(ancestors.map(a =>
+        a.handle.evaluate((s, i) => { s.records[i].check(); }, a.index)));
+      await verifyFrames();
       const element = await handle.evaluateHandle((s, i) => s.records[i].check(), index);
-      const verify = () => handle.evaluate((s, i) => { s.records[i].check(); }, index);
+      const verify = async () => {
+        await verifyFrames();
+        await handle.evaluate((s, i) => { s.records[i].check(); }, index);
+      };
       try { return await fn(element.asElement(), verify); }
       finally { await element.dispose(); }
     });
@@ -224,7 +257,11 @@ async function observePage(page, { offset = 0, limit = 30, scope = 'main', maxCh
   }
   try {
     if (await collect(page.mainFrame(), 0)) overview.nextOffset = offset + items.length;
-    return { overview, perform, click: id => perform(id, 'click'), readRegion,
+    const assertCurrent = () => handles[0].evaluate(state => {
+      if (location.href !== state.docURL || !state.root.isConnected)
+        throw new Error('Page changed; take a new observation');
+    });
+    return { overview, checks, assertCurrent, perform, click: id => perform(id, 'click'), readRegion,
       bounds: id => withElement(id, el => el.boundingBox()), dispose };
   } catch (error) {
     await dispose();
@@ -232,4 +269,4 @@ async function observePage(page, { offset = 0, limit = 30, scope = 'main', maxCh
   }
 }
 
-module.exports = { observePage };
+module.exports = { observePage, checkExpected };

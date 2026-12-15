@@ -9,19 +9,20 @@ let session, browser;
 const revision = z.string().uuid();
 const id = z.number().int().positive();
 const text = obj => ({ type: 'text', text: JSON.stringify(obj) });
-let queue = Promise.resolve();
-async function getSession() {
+let opening;
+async function openSession() {
   if (session && browser.isConnected()) return session;
   const connection = await connect();
-  browser = connection.browser;
   session = createSession(await withAgentControl(() => connection.context.newPage()));
+  browser = connection.browser;
   return session;
 }
 
 function tool(name, description, inputSchema, run) {
   server.registerTool(name, { description, inputSchema }, args => {
-    const job = queue.then(async () => {
-      const current = await getSession();
+    // Only coalesce connection setup. SDK and MCP share one profile queue.
+    opening ??= openSession().finally(() => { opening = null; });
+    return opening.then(async current => {
       const result = await run(current, args);
       return result.content ? result : { content: [text(result)] };
     }).catch(error => ({
@@ -32,8 +33,6 @@ function tool(name, description, inputSchema, run) {
           'Observe and verify current state before retrying. Action may have taken effect.'
       })]
     }));
-    queue = job;
-    return job;
   });
 }
 
@@ -53,6 +52,9 @@ tool('act', 'One action. Use value for navigate (URL), scroll (signed pixels), f
   value: z.union([z.string().max(16000), z.number().int(), z.array(z.string()).max(100)]).optional(),
   x: z.number().nonnegative().optional(), y: z.number().nonnegative().optional(), imageId: revision.optional(),
   compact: z.boolean().optional().describe('Only report changes. Call observe for fresh ids.'),
+  skipIfMet: z.boolean().optional().describe('Skip the action if all expect conditions already hold.'),
+  timeoutMs: z.number().int().min(1).max(30000).optional().describe('Time budget for observing the effect.'),
+  queueMs: z.number().int().min(1).max(30000).optional().describe('Maximum age at dispatch.'),
   expect: z.object({ text: z.string().min(1).optional(), url: z.string().min(1).optional(),
     selector: z.string().min(1).optional() }).optional()
 }, (s, args) => s.act(args));

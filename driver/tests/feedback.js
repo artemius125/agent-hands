@@ -56,6 +56,25 @@ const { observeAction } = require('../feedback');
     assert.equal(runs, 2);
     assert.equal(missing.report.status, 'unverified');
     await missing.snapshot.dispose();
+    // The result appears after the last poll but before the final DOM capture.
+    const frame = page.mainFrame();
+    const original = frame.evaluateHandle;
+    frame.evaluateHandle = async function(fn, arg, ...rest) {
+      if (arg?.expect?.selector === '#late') {
+        await page.evaluate(() => document.querySelector('main').insertAdjacentHTML(
+          'beforeend','<p id="late">Late result</p>'));
+      }
+      return original.call(this, fn, arg, ...rest);
+    };
+    try {
+      const late = await observeAction(page, before, async () => {},
+        {expect:{selector:'#late'}, timeoutMs:100, quietMs:30});
+      assert.equal(late.report.status, 'verified');
+      assert.ok(late.snapshot.overview.items.some(i=>i.label==='Late result'));
+      await late.snapshot.dispose();
+    } finally { frame.evaluateHandle = original; }
+    await assert.rejects(observeAction(page, before, () => { runs++; },
+      {skipIfMet:true, expect:{selector:'['}}), /Invalid expect.selector/);
     await assert.rejects(observeAction(page, before, () => { throw Error('original'); }), /original/);
     await assert.rejects(observeAction(page, before, () => { runs++; }, { expect: { other: 'x' } }));
     assert.equal(runs, 2);

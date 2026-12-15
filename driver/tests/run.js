@@ -1,6 +1,6 @@
 const {spawnSync} = require('node:child_process');
 const {join} = require('node:path');
-for (const test of ['observe','perception','feedback','vision','session','mcp','../../viewer/tests/handoff']) {
+for (const test of ['observe','perception','feedback','vision','session','dynamic','mcp','../../viewer/tests/handoff']) {
   console.log('Running',test);
   const result = spawnSync(process.execPath,[join(__dirname,test+'.js')],{
     stdio:'inherit',timeout:120000

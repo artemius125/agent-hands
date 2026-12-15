@@ -57,7 +57,7 @@ class DriverSession {
     const current = await lastHandoff();
     if (current?.id !== this.generation) throw changed(current);
     if (!this.snapshot || revision !== this.revision || this.page.isClosed()) {
-      throw new Error('Stale revision. Observe the page again before deciding.');
+      throw Object.assign(new Error('Stale revision. Observe the page again before deciding.'), {code:'STALE_REVISION'});
     }
   }
 
@@ -102,12 +102,22 @@ class DriverSession {
     });
   }
 
-  act({ revision, action, id, value, x, y, imageId, expect, compact = false }) {
+  async act({ revision, action, id, value, x, y, imageId, expect, compact = false,
+    queueMs = 15000, timeoutMs, skipIfMet = false }) {
+    if (!Number.isInteger(queueMs) || queueMs < 1 || queueMs > 30000)
+      throw new RangeError('queueMs must be between 1 and 30000');
+    const deadline = performance.now() + queueMs;
+    // The caller must not be able to mutate a queued decision.
+    expect = structuredClone(expect);
+    value = structuredClone(value);
     return withAgentControl(async () => {
       await this.guard(revision);
       const page = this.page;
       let inputMatched;
       const execute = async () => {
+        await this.snapshot.assertCurrent();
+        if (performance.now() >= deadline)
+          throw Object.assign(new Error('Queued action expired. Observe again.'), {code:'QUEUE_EXPIRED'});
         switch (action) {
           case 'navigate': {
             const url = new URL(value);
@@ -135,8 +145,9 @@ class DriverSession {
       try {
         const observe = { ...this.observeOptions };
         if (['navigate','back','forward'].includes(action)) observe.offset = 0;
-        const { snapshot, report } = await observeAction(page, this.snapshot.overview, execute, { expect, observe });
-        if (action === 'fill') {
+        const { snapshot, report } = await observeAction(page, this.snapshot.overview, execute,
+          { expect, observe, timeoutMs, skipIfMet });
+        if (action === 'fill' && !report.skipped) {
           report.inputMatched = inputMatched;
           if (inputMatched !== true) report.status = 'unverified';
         }
@@ -149,7 +160,7 @@ class DriverSession {
         await this.replace(null);
         throw error;
       }
-    });
+    }, {deadline});
   }
 
   async dispose() {

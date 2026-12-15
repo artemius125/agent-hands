@@ -12,6 +12,9 @@ lab(async ({ call, url, client }) => {
   const id = label => view.overview.items.find(i => i.label === label).id;
   await act('navigate',{value:url,expect:{text:'Лавка'}});
   assert.equal(view.report.status, 'verified');
+  await act('click',{id:id('Услуги'),expect:{text:'Лавка'},skipIfMet:true,queueMs:5000,timeoutMs:500});
+  assert.equal(view.report.skipped,true);
+  assert.equal(view.overview.url,url);
   await assert.rejects(call('act',{revision:first,action:'click',id:1}), /Stale revision/);
   const image = await call('vision',{revision:view.revision,maxDimension:600});
   assert.ok(image.imageBytes > 0 && image.markers.length >= 2);

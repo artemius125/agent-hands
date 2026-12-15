@@ -47,9 +47,36 @@ async function acquireControl({ viewer = false, timeout } = {}) {
   return () => file.close();
 }
 
-async function withAgentControl(action, { acceptHandoff = false, onWait } = {}) {
+// Reserve the local FIFO slot synchronously, before any file I/O. flock still
+// arbitrates between processes and the viewer. Nested calls share their turn.
+const tails = new Map();
+const expired = () => Object.assign(new Error('Queued action expired. Observe again.'), {code:'QUEUE_EXPIRED'});
+
+async function withAgentControl(action, { acceptHandoff = false, onWait, deadline = Infinity } = {}) {
   if (scope.getStore()?.active) return action();
-  const before = await lastHandoff();
+  const key = profilePath();
+  const previous = tails.get(key);
+  if (previous) onWait?.();
+  let timer, cancelled = false;
+  const ready = Promise.allSettled([previous, lastHandoff()]);
+  const job = ready.then(([, result]) => {
+    clearTimeout(timer);
+    if (cancelled) throw expired();
+    if (result.status === 'rejected') throw result.reason;
+    return runLocked(action, result.value, acceptHandoff, previous ? undefined : onWait, deadline);
+  });
+  // An expired caller can leave immediately. Its successor must still wait
+  // for the original predecessor, even if the cancelled slot never runs.
+  const cleanup = () => { if (tails.get(key) === job) tails.delete(key); };
+  tails.set(key, job);
+  job.then(cleanup, cleanup);
+  if (!Number.isFinite(deadline)) return job;
+  return Promise.race([job, new Promise((_, reject) => {
+    timer = setTimeout(() => { cancelled = true; reject(expired()); }, Math.ceil(deadline - performance.now()));
+  })]);
+}
+
+async function runLocked(action, before, acceptHandoff, onWait, deadline) {
   let release;
   if (onWait) {
     try { release = await acquireControl({ timeout: 0 }); }
@@ -58,7 +85,14 @@ async function withAgentControl(action, { acceptHandoff = false, onWait } = {}) 
       onWait();
     }
   }
-  release ||= await acquireControl();
+  const remaining = deadline - performance.now();
+  if (!release && remaining <= 0) throw expired();
+  try {
+    release ||= await acquireControl({timeout: Number.isFinite(remaining) ? Math.ceil(remaining) / 1000 : undefined});
+  } catch (error) {
+    if (error.code === 'CONTROL_BUSY') throw expired();
+    throw error;
+  }
   const owner = { active: true };
   try {
     let after = await lastHandoff();
@@ -68,6 +102,7 @@ async function withAgentControl(action, { acceptHandoff = false, onWait } = {}) 
       await recordHandoff(after);
     }
     if (!acceptHandoff && before?.id !== after?.id) throw changed(after);
+    if (performance.now() >= deadline) throw expired();
     return await scope.run(owner, action);
   } finally {
     owner.active = false;
