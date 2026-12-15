@@ -1,0 +1,37 @@
+const assert = require('node:assert/strict');
+const { lab } = require('./lab');
+lab(async ({ call, url, client }) => {
+  const {tools} = await client.listTools();
+  assert.deepEqual(tools.map(t => t.name).sort(), ['act','observe','read','resume','tabs','vision']);
+  let view = await call('observe');
+  const first = view.revision;
+  const act = async (action, options = {}) => {
+    view = await call('act', {revision:view.revision,action,...options});
+    assert.ok(view.revision && !view.report.observationError);
+  };
+  const id = label => view.overview.items.find(i => i.label === label).id;
+  await act('navigate',{value:url,expect:{text:'Лавка'}});
+  assert.equal(view.report.status, 'verified');
+  await assert.rejects(call('act',{revision:first,action:'click',id:1}), /Stale revision/);
+  const image = await call('vision',{revision:view.revision,maxDimension:600});
+  assert.ok(image.imageBytes > 0 && image.markers.length >= 2);
+  await act('click',{id:id('Услуги')});
+  await act('click',{id:id('Стрижка 16:00'),expect:{text:'Выбрано 16:00'},compact:true});
+  assert.equal(view.report.status, 'verified');
+  assert.equal(view.overview, undefined);
+  assert.match((await call('read',{revision:view.revision,id:0})).text,/Выбрано 16:00/);
+  view = await call('observe');
+  await act('click',{id:id('График работы')});
+  await act('click',{id:id('В начало')});
+  const {tabs} = await call('tabs');
+  assert.equal(tabs.length,2);
+  await call('tabs',{tabId:tabs.find(t=>!t.current).tabId});
+  await assert.rejects(call('read',{revision:view.revision,id:0}), /Stale revision/);
+  view = await call('observe');
+  assert.equal(view.overview.url,url);
+  await act('navigate',{value:url+'delivery'});
+  await act('fill',{id:id('Комментарий'),value:'У двери'});
+  assert.equal(view.report.inputMatched,true);
+  assert.doesNotMatch(JSON.stringify(view.report),/У двери/);
+  console.log('MCP stdio + CDP passed');
+}).catch(error=>{console.error(error);process.exitCode=1});

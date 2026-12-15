@@ -1,17 +1,22 @@
 {
   "name": "agent-hands-driver",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "patchright-драйвер для Brave в Agent Hands: человеческие клики, ввод и скролл",
+  "description": "Agent Hands CDP driver and MCP server",
   "main": "driver.js",
   "type": "commonjs",
   "scripts": {
     "smoke": "node tests/smoke.js",
     "canary": "node tests/canary.js",
-    "ozon": "node tests/ozon.js"
+    "ozon": "node tests/ozon.js",
+    "mcp": "node mcp.js",
+    "test": "node tests/run.js"
   },
   "dependencies": {
-    "patchright": "^1.64.3"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "patchright": "^1.64.3",
+    "pngjs": "^7.0.0",
+    "zod": "^4.6.7"
   },
   "engines": {
     "node": ">=20"

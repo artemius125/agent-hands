@@ -1,6 +1,5 @@
 // Драйвер «рук»: patchright подключается к уже запущенному Brave по CDP.
-// Свой браузер не запускает. Все действия — человеческие: кривая мыши,
-// посимвольный ввод, паузы, скролл колесом.
+// Свой браузер не запускает.
 const { chromium } = require('patchright');
 const { withAgentControl, lastHandoff } = require('../control');
 const { observePage } = require('./observe');
@@ -55,8 +54,8 @@ async function humanMove(page, x, y) {
 }
 
 async function humanClick(page, target) {
-  const loc = typeof target === 'string' ? page.locator(target).first() : target;
-  await loc.scrollIntoViewIfNeeded().catch(() => {});
+  const loc = typeof target === 'string' ? page.locator(target) : target;
+  await loc.click({ trial: true, timeout: 3000 });
   await pause(150, 400);
   const box = await loc.boundingBox();
   if (!box) throw new Error('элемент без геометрии: ' + (typeof target === 'string' ? target : 'locator'));
@@ -64,17 +63,17 @@ async function humanClick(page, target) {
   const y = box.y + box.height * rnd(0.3, 0.7);
   await humanMove(page, x, y);
   await pause(80, 260);
-  await page.mouse.down();
-  await sleep(rnd(45, 120));
-  await page.mouse.up();
+  // Recheck the target after movement. Never dispatch blindly to an overlay.
+  await loc.click({ timeout: 3000 });
   await pause(200, 700);
 }
 
 async function humanType(page, target, text) {
-  const loc = typeof target === 'string' ? page.locator(target).first() : target;
+  const loc = typeof target === 'string' ? page.locator(target) : target;
   await humanClick(page, loc);
-  await loc.fill('').catch(() => {}); // не дописывать к старому запросу
+  await loc.fill('', { timeout: 3000 });
   for (const ch of text) {
+    if (!await loc.evaluate(el => el.matches(':focus'))) throw new Error('Input lost focus');
     await page.keyboard.type(ch);
     await sleep(rnd(45, 150));
   }
@@ -101,6 +100,7 @@ async function sessionState(page) {
 }
 
 module.exports = {
+  createSession: page => new (require('./session').DriverSession)(page),
   connect, pause, withAgentControl, lastHandoff, resumePage,
   humanMove: (...args) => withAgentControl(() => humanMove(...args)),
   humanClick: (...args) => withAgentControl(() => humanClick(...args)),
